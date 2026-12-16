@@ -1,0 +1,27 @@
+# Natural Gas Workbench
+
+A local Windows workbench for saved MCX data and paper-only research. Research Validation for the Dec 10–11, 2026 engineering sessions is **INSUFFICIENT DATA**.
+
+## Windows quick start
+
+1. Install Python 3 and double-click **Open-Natural-Gas.bat**. Keep its console open and open `http://127.0.0.1:8502` in Chrome if needed. The launcher uses `research-demo.sqlite` in the Workbench folder.
+2. In **Data Library**, filter the expiry, strike, side and security ID. **Open Chart** uses the exact saved session offline, including after expiry. The first and last candle and internal gaps describe observed coverage. Raw volume remains unit unverified. Use **Check Eligibility** with your cutoff and research settings before a backtest.
+3. In **Multi-session Research**, choose a contract, dates, cutoff and costs to run the baseline. In **Strategy Lab & Compare**, choose versioned strategies on one common eligible set of dates. Reopen a saved report from its dropdown to verify its hashes and ledger.
+4. In **Research Validation**, preview development only, declare previously seen dates, and freeze the plan with a later, disjoint holdout and explicit minimums and thresholds. Evaluate the frozen holdout, then use **Reopen Report** to verify the verdict. Dec 10–11 are already-seen engineering dates.
+5. In **Offline Paper Replay**, choose an exact saved session, strategy, cutoff, costs and positive loss limit. **Start Replay** freezes the setup and pauses before the first open. **Step One Event** advances an open or a candle completion. Use **Resume**, **Pause**, or **Stop Replay**. **Open and Verify** checks the saved event journal and ledger offline.
+
+The demo remains under **Demo Strategy Lab** and **Paper Bot**. **MCX Daily CSV** accepts a Date Wise CSV from the official exchange. [MCX Bhavcopy](https://www.mcxindia.com/market-data/bhavcopy?slinkpage=y)
+
+## Live-Data Paper
+
+This mode requires `websockets>=17.3,<18` and a Dhan Data API entitlement. **PAPER ONLY / UNVALIDATED STRATEGY** remains visible throughout the run. Enter the exact active option, explicit IST session bounds and cutoff, strategy, costs, risk and observation settings. Enter the client ID and token yourself in the masked fields, confirm, and select **Start Live Paper**. The browser clears both fields. The server keeps them in memory for the Dhan TLS handshake and any bounded reconnects during that run.
+
+Fills use timestamped observed trades under **Observed ticker price v1**. The first minute after startup or a continuity reset is discarded. The replay and live-data paper loss gates check projected round-trip costs before an attempted entry and realized net after exit. The gate can block entries and supplies no guaranteed loss cap.
+
+**Stop Live Paper** cancels pending entries. A position without a defensible observed exit remains unresolved. Restart interrupts the old run and requires a new manual start. Use **Open Saved Audit** and **Export Verified Audit** after Stop or cutoff for a credential-free local record. Use **Test Feed Reconnect** only in a separate session from the uninterrupted acceptance window.
+
+The [paper-only acceptance report](PAPER_ACCEPTANCE.md) contains the isolated Windows launch command, predeclared provider window and remaining checklist. [DhanHQ feed reference](https://github.com/dhan-oss/dhanhq-skills/blob/main/skills/dhanhq/references/live-feed.md) · [Data API entitlement](https://dhan.co/support/platforms/dhanhq-api/is-a-data-api-subscription-required/)
+
+## Regression tests
+
+Run `py -3 -m unittest discover -v`. Browser-like tests use Node when available. The optional Dec 10 exchange CSV test uses `MCX_PUBLIC_CSV` if set to the local fixture path.

@@ -1,0 +1,1230 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Natural Gas Workbench</title>
+<style>
+:root{color-scheme:dark;--a:#53e1c4;--bg:#101722;--p:#172332;--edge:#2a3d50;--m:#adc0d4}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:#eff6fc;font:16px system-ui;display:grid;grid-template-columns:220px 1fr;min-height:100vh}aside{background:#121c28;padding:24px 16px;border-right:1px solid var(--edge)}aside b{display:block;margin:0 8px 30px;color:var(--a);letter-spacing:.08em}aside button{display:block;width:100%;text-align:left;margin-bottom:8px}main{padding:28px;max-width:1440px;width:100%}header{color:var(--a);border-bottom:1px solid var(--edge);padding-bottom:20px;font-weight:650}h1{margin:25px 0 9px}p,small{color:var(--m)}.card{background:var(--p);border:1px solid var(--edge);border-radius:12px;padding:20px;margin:18px 0}.row{display:flex;flex-wrap:wrap;gap:12px;align-items:end}.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}.stats b{display:block;font-size:24px;margin-top:8px}button,input,select{font:inherit;border:1px solid var(--edge);border-radius:7px;padding:9px 12px;color:inherit;background:#1c2b3c}button{cursor:pointer}button:hover,button:focus-visible{outline:2px solid var(--a)}button.primary{background:var(--a);color:#101722;font-weight:700}label{display:grid;gap:6px;color:var(--m)}table{width:100%;border-collapse:collapse;text-align:left}th,td{padding:10px;border-bottom:1px solid var(--edge)}th{color:var(--m)}.scroll{overflow:auto}.msg{min-height:25px;color:var(--a)}canvas{width:100%;height:300px}.warning{color:#ffd086}.active{border-color:var(--a)}@media(max-width:760px){body{display:block}aside{border:0;display:flex;flex-wrap:wrap;gap:6px}aside b{margin:8px 12px 8px 0}aside button{width:auto;font-size:13px}main{padding:15px}}
+</style>
+<aside id="nav"><b>NATGAS WORKBENCH</b></aside><main><header>MCX / NATURAL GAS <small>· LOCAL RESEARCH · NO BROKER ORDERS</small></header><div id="screen"><h1>Opening Natural Gas Workbench…</h1><p>If this stays here, press Ctrl+F5. Make sure JavaScript is enabled for this local app.</p></div><div id="message" class="msg" role="status"></div></main>
+<script>
+(() => {
+"use strict";
+const labels=['Overview','Data Library','Candles & Options','Demo Strategy Lab','Saved Runs','Paper Bot','Data Quality','MCX Daily CSV','Dhan 1-Minute','Research Backtest','Multi-session Research','Strategy Lab &amp; Compare','Research Validation','Offline Paper Replay','Live-Data Paper'];
+let state={coverage:[],imports:[],runs:[],replays:[],symbols:[]}, page=0, busy=false, selected=0, daily={contracts:[],imports:[]};
+const dhan={contracts:[],sessions:[],contractId:'',savedId:'',date:'',rangeStart:'',rangeEnd:'',rangeDiagnostics:false,range:null,filter:'',latest:'',chart:null,busy:false};
+const research={sessions:[],runs:[],sessionId:'',reportId:'',lookback:'3',cutoff:'',fee:'',slippage:'',report:null,busy:false};
+const multi={contracts:[],reports:[],latest:'',contract:'',start:'',end:'',lookback:'3',cutoff:'',fee:'',slippage:'',reportId:'',report:null,busy:false};
+const compare={contracts:[],reports:[],latest:'',contract:'',start:'',end:'',cutoff:'',fee:'',slippage:'',
+ lookback:'3',openingWindow:'3',openingStart:'',reboundLookback:'3',selected:new Set(['close-breakout-v1','opening-range-v1','rolling-rebound-v1']),
+ reportId:'',report:null,busy:false};
+const library={filters:{expiry:'',strike:'',side:'',security_id:''},appliedFilters:{},lookback:'3',cutoff:'',fee:'',slippage:'',
+ checked:null,sessions:[],request:0,loading:false,loaded:false,error:''};
+const validation={contracts:[],plans:[],latest:'',selected:'',current:null,preview:null,report:null,busy:false,attested:false,
+ draft:{Contract:'',Strategy:'close-breakout-v1',Window:'3',OpeningStart:'',Cutoff:'',Fee:'',Slippage:'',StressFee:'',StressSlippage:'',
+ DevStart:'',DevEnd:'',DevDays:'',DevTrades:'',HoldStart:'',HoldEnd:'',HoldDays:'',HoldTrades:'',
+ BaseNet:'',StressNet:'',Drawdown:'',Streak:'',Mode:'fresh',Seen:''}};
+const paper={sessions:[],replays:[],current:null,selected:'',playing:false,timer:null,tick:null,generation:0,busy:false,stopping:false,
+ draft:{Session:'',Strategy:'close-breakout-v1',Window:'3',OpeningStart:'',Cutoff:'',Fee:'',Slippage:'',Limit:'',Pace:'0'}};
+const live={runs:[],current:null,active:null,selected:'',available:null,provider:'',timer:null,busy:false,request:0,
+ draft:{Id:'',Expiry:'',Strike:'',Side:'CE',Transport:'websocket',Strategy:'close-breakout-v1',Window:'3',OpeningStart:'',Start:'',End:'',Cutoff:'',
+ Fee:'',Slippage:'',Limit:'',Age:'20',Observation:'5'}};
+const screen=document.querySelector('#screen'),msg=document.querySelector('#message');
+const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const money=p=>'₹'+(p/100).toFixed(2);
+const btn=(label,action,primary=true)=>'<button class="'+(primary?'primary':'')+'" data-act="'+action+'">'+label+'</button>';
+const table=(cols,rows)=>rows.length?'<div class="scroll"><table><thead><tr>'+cols.map(s=>'<th>'+esc(s)+'</th>').join('')+'</tr></thead><tbody>'+rows.map(r=>'<tr>'+r.map(v=>'<td>'+esc(v)+'</td>').join('')+'</tr>').join('')+'</tbody></table></div>':'<p>No records yet.</p>';
+const field=(label,id,value)=>'<label>'+label+'<input type="date" id="'+id+'" value="'+value+'"></label>';
+const dates=(a='2026-11-01',b='2026-11-30')=>field('From (IST)','start',a)+field('To (IST)','end',b);
+const select=(label,id,values)=>'<label>'+label+'<select id="'+id+'">'+values.map(x=>'<option>'+esc(x)+'</option>').join('')+'</select></label>';
+const top=(name,desc)=>'<h1>'+name+'</h1><p>'+desc+'</p>';
+const card=(s)=>'<section class="card">'+s+'</section>';
+const runOptions=()=>select('Saved run','run',state.runs.map(r=>r.id));
+const cfg=()=>Object.fromEntries(['start','end','symbol','kind','lookback','fee'].map(k=>[k,document.getElementById(k)?.value]).filter(x=>x[1]!==undefined));
+async function api(path,body){let r=await fetch('/api/'+path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{});let x=await r.json();if(!r.ok)throw Error(x.error);return x}
+async function update(){state=await api('state')}
+function open(p){if(page===13&&p!==13)haltPaper();if(page===14&&p!==14)haltLivePoll();page=p;msg.textContent=''; render();if(p===1)refreshLibrary();if(p===7)api('daily-state').then(x=>{daily=x;if(page===7)render()}).catch(e=>msg.textContent=e.message);if(p===8)refreshDhanSaved().catch(e=>dhanMessage(e.message));if(p===9)refreshResearch().catch(e=>researchMessage(e.message));if(p===10)refreshMulti().catch(e=>multiMessage(e.message));if(p===11)refreshCompare().catch(e=>compareMessage(e.message));if(p===12)refreshValidation().catch(e=>validationMessage(e.message));if(p===13)refreshPaper().catch(e=>paperMessage(e.message));if(p===14)refreshLive().catch(e=>liveMessage(e.message));}
+function render(){
+ document.querySelector('#nav').innerHTML='<b>NATGAS WORKBENCH</b>'+labels.map((n,i)=>'<button class="'+(page===i?'active':'')+'" data-act="nav'+i+'">'+n+'</button>').join('');
+ if(page===0)screen.innerHTML=top('Natural Gas overview','Load data, inspect candles and test a strategy.')+card('<div class="stats">'+['Loaded contracts|'+state.coverage.length,'Saved backtests|'+state.runs.length,'Paper replays|'+state.replays.length].map(s=>{let [a,b]=s.split('|');return '<div>'+a+'<b>'+b+'</b></div>'}).join('')+'</div>')+card('<div class="row">'+btn('Open Data Library','nav1')+btn('View Candles','nav2',false)+btn('Open Demo Strategy Lab','nav3',false)+'</div>');
+ if(page===1)renderLibrary();
+ if(page===2)screen.innerHTML=top('Candles & Options','Select a fixed demo contract to inspect OHLC candles.')+card('<div class="row">'+select('Contract','symbol',state.symbols)+dates('2026-11-04','2026-11-04')+btn('View Chart','chart')+'</div>')+card('<div id="chartHelp">Load a range in Data Library, then click View Chart.</div><canvas id="chart" aria-label="Candlestick prices"></canvas><small id="hover"></small>');
+ if(page===3)screen.innerHTML=top('Demo Strategy Lab','Demo strategy: buy a close breakout at the next candle open, then exit at the final demo candle open.')+card('<div class="row">'+select('Contract','symbol',state.symbols)+dates()+select('Lookback','lookback',[3,2,4,5,6,7,8])+'<label>Round-trip fee per unit (₹)<input id="fee" type="number" min="0" step="0.01" value="0.10"></label>'+btn('Run Backtest','run')+'</div>')+card('<small>One background backtest at a time. Settings, input snapshot and results are stored. Demo P&L is per price unit, not per lot.</small>');
+ if(page===4){let r=state.runs.find(q=>q.id===selected)||state.runs[0];screen.innerHTML=top('Saved Backtest Runs','Review runs and compare results; different dates or fees are not like-for-like.')+card(table(['Run','Contract','Strategy','Range','Trades','Net per unit'],state.runs.map(q=>[q.id,q.settings.symbol,q.settings.strategy,q.settings.start+' to '+q.settings.end,q.result.trades.length,money(q.result.net)])))+(r?card('<div class="row">'+runOptions()+btn('View Trade Ledger','ledger')+'</div><h2>Trade ledger · #'+r.id+'</h2><p>Input snapshot: '+esc(r.fingerprint.slice(0,16))+' · Skipped sessions: '+r.result.skipped_sessions.length+'</p>'+table(['Entry (IST)','Exit (IST)','Entry','Exit','Net per unit'],r.result.trades.map(t=>[t.entry,t.exit,money(t.entry_price),money(t.exit_price),money(t.net)]))):'');let sel=document.querySelector('#run');if(sel&&r)sel.value=r.id;}
+ if(page===5)screen.innerHTML=top('Paper Bot','Offline replay only. No live market feed or brokerage orders.')+card(state.runs.length?'<div class="row">'+runOptions()+btn('Replay Saved Setup','replay')+'</div><p>Reuses the exact saved strategy settings and candle snapshot.</p>':'<p>Save a backtest before running paper replay.</p>')+card(table(['Run','Mode','Trades','Broker Orders'],state.replays.map(r=>[r.run_id,r.mode,r.result.trades.length,r.broker_orders])));
+ if(page===6)screen.innerHTML=top('Data Quality & Import History','Check what loaded and which requested dates are outside sample coverage.')+card(table(['From','To','Status','Inserted','Skipped duplicates','Unavailable dates'],state.imports.map(j=>[j.from,j.to,j.status,j.inserted,j.duplicates_skipped,j.unavailable_dates.join(', ')])));
+ if(page===7){
+   const latest=daily.imports[0];
+   const opt=dailyOptions('');
+   screen.innerHTML=top('MCX Daily CSV','Exchange daily data, separate from the synthetic five-minute strategy and paper replay.')+
+      card('<div class="row"><label>MCX Bhavcopy Date Wise CSV<input id="dailyFile" type="file" accept=".csv,text/csv"></label>'+btn('Import CSV','dailyImport')+'</div><p>Duplicates are skipped. Conflicting rows do not overwrite old data.</p>')+
+      card('<div class="row"><label>Filter contracts<input id="dailyFilter" placeholder="e.g. NATGASMINI 330 PE"></label><label>Product and contract<select id="dailyContract">'+opt+'</select></label>'+dates(latest?.from||'2026-12-10',latest?.to||'2026-12-10')+btn('View Daily Chart','dailyChart')+'</div>')+
+      card('<div id="chartHelp">Only complete traded OHLC draws a candle. Close-only rows remain in the table.</div><canvas id="chart" aria-label="MCX daily candlesticks"></canvas><small id="hover"></small><div id="dailyRows"></div>')+
+      card('<h2>MCX daily import history</h2>'+table(['File','From','To','Added','Duplicates','Conflicts','Incomplete OHLC'],daily.imports.map(j=>[j.file,j.from,j.to,j.inserted,j.duplicates_skipped,j.conflicts_preserved,j.missing_ohlc])));
+ }
+ if(page===8)renderDhan();
+ if(page===9)renderResearch();
+ if(page===10)renderMulti();
+ if(page===11)renderCompare();
+ if(page===12)renderValidation();
+ if(page===13)renderPaper();
+ if(page===14)renderLive();
+
+}
+const dhanLabel=c=>`${c.symbol} ${c.expiry} · ${c.strike} ${c.side} · ID ${c.security_id}`;
+const dhanOption=(value,label)=>`<option value="${esc(value)}">${esc(label)}</option>`;
+const libraryFilterFields={libraryExpiry:'expiry',libraryStrike:'strike',librarySide:'side',libraryId:'security_id'};
+const librarySettingFields={libraryLookback:'lookback',libraryCutoff:'cutoff',libraryFee:'fee',librarySlippage:'slippage'};
+const inputField=(label,id,value,attributes='')=>`<label>${label}<input id="${id}" value="${esc(value)}" ${attributes}></label>`;
+function renderLibrary(){
+ const f=library.filters;
+ screen.innerHTML=top('Data Library','Saved MCX NATGASMINI 1-minute options. Open exact charts offline, including after expiry.')+
+   card('<div class="row">'+field('Expiry','libraryExpiry',esc(f.expiry))+
+     inputField('Strike','libraryStrike',f.strike,'inputmode="decimal"')+
+     '<label>Side<select id="librarySide">'+dhanOption('','All')+dhanOption('CE','CE')+dhanOption('PE','PE')+'</select></label>'+
+     inputField('Exact security ID','libraryId',f.security_id,'inputmode="numeric"')+
+     btn('Apply Filters','libraryFilter')+btn('Open Dhan Loader','nav8',false)+'</div>'+
+     '<p>Expired archive unavailable. Previously saved snapshots remain accessible.</p>')+
+   card('<h2>Backtest eligibility</h2><div class="row">'+
+     inputField('Lookback','libraryLookback',library.lookback,'type="number" min="2" max="60"')+
+     inputField('Flat-by cutoff (IST)','libraryCutoff',library.cutoff,'type="time" required')+
+     inputField('Round-trip fee per price unit','libraryFee',library.fee,'inputmode="decimal" placeholder="Enter 0 if none"')+
+     inputField('Slippage per fill per price unit','librarySlippage',library.slippage,'inputmode="decimal" placeholder="Enter 0 if none"')+
+     btn('Check Eligibility','libraryCheck')+'</div><p>Copy settings from a research tab or enter them here.</p><div class="row">'+
+     btn('Use Single-day Settings','librarySingle',false)+btn('Use Multi-session Settings','libraryMulti',false)+'</div>')+
+   card('<h2>Saved sessions</h2><div id="librarySessions" aria-live="polite"></div>'+
+     '<p>First and last candle times and internal gaps describe observed coverage. Full-session coverage requires independent verification. Volume unit unverified.</p>')+
+   '<div id="libraryDhanOutcomes"></div>'+
+   card('<h2>Load historical demo data</h2><div class="row">'+select('Dataset','kind',['Both','Futures','Options'])+dates()+
+     btn('Load Data','load')+btn('Previous Month','previous',false)+'</div><p>Demo coverage: October and November 2026 weekdays. Not an exchange calendar.</p>')+
+   card('<h2>Stored demo coverage</h2>'+table(['Contract','First candle','Last candle','Rows'],state.coverage));
+ document.querySelector('#librarySide').value=f.side;
+ showLibrarySessions();
+ showDhanRange();
+}
+function gapCell(coverage){
+ if(!coverage)return 'Unavailable';
+ if(!coverage.gaps.length)return '0';
+ return '<details><summary>'+esc(coverage.absent_between)+' minute starts</summary>'+coverage.gaps.map(g=>
+   '<div>'+esc(g.from.slice(11,16))+'–'+esc(g.to.slice(11,16))+' ('+esc(g.minutes)+')</div>').join('')+'</details>';
+}
+function showLibrarySessions(){
+ if(page!==1)return;
+ const box=document.querySelector('#librarySessions');
+ if(library.loading){box.textContent='Checking saved sessions…';return;}
+ if(library.error){box.textContent=library.error;return;}
+ if(!library.sessions.length){box.textContent=library.loaded?'No saved sessions match these filters.':'Loading saved sessions…';return;}
+ const headings=['Contract','IST date','Source','Candles','First (IST)','Last (IST)','Internal gaps',
+   'Full session','Backtest eligibility','Chart'];
+ box.innerHTML='<div class="scroll"><table><thead><tr>'+headings.map(h=>'<th scope="col">'+h+'</th>').join('')+
+   '</tr></thead><tbody>'+library.sessions.map(s=>{
+     const c=s.coverage,e=s.eligibility;
+     const status=!c?'Ineligible · '+e.reason:!library.checked?'Unchecked':
+       e.status==='eligible'?'Eligible at '+library.checked.cutoff+' IST':'Ineligible · '+e.reason;
+     return '<tr>'+[dhanLabel(s.contract),s.session,`${s.source} · ${s.interval_minutes}-minute`,s.candle_count,
+       c?.first.slice(11,16),c?.last.slice(11,16)].map(value=>'<td>'+esc(value)+'</td>').join('')+
+       '<td>'+gapCell(c)+'</td><td>'+(c?.full_session_verified?'Verified':'Unverified')+'</td><td>'+esc(status)+'</td><td>'+
+       (c?btn('Open Chart','libraryChart'+Number(s.id),false):'Snapshot incomplete')+'</td></tr>';
+   }).join('')+'</tbody></table></div>';
+}
+async function refreshLibrary(){
+ const id=++library.request;
+ const settings=library.checked;
+ library.loading=true;library.error='';showLibrarySessions();
+ try{
+   const result=await api('research-library',{filters:library.appliedFilters,...(settings?{settings}:{})});
+   if(id!==library.request)return;
+   library.sessions=result.sessions;library.loaded=true;
+ }catch(e){
+   if(id!==library.request)return;
+   library.error=e.message;
+ }finally{
+   if(id===library.request){library.loading=false;showLibrarySessions();}
+ }
+}
+async function handleLibrary(action){
+ if(action.startsWith('libraryChart')){
+   if(dhan.busy){msg.textContent='Wait for the current Dhan operation to finish before opening a chart.';return;}
+   open(8);
+   return handleDhan('dhanCoverageView'+action.slice('libraryChart'.length));
+ }
+ if(action==='librarySingle'||action==='libraryMulti'){
+   const settings=action==='librarySingle'?research:multi;
+   for(const [id,field] of Object.entries(librarySettingFields)){
+     library[field]=settings[field];document.querySelector('#'+id).value=settings[field];
+   }
+   library.checked=null;
+   if(library.error)await refreshLibrary();else showLibrarySessions();
+   return;
+ }
+ for(const [id,field] of Object.entries(libraryFilterFields))library.filters[field]=document.querySelector('#'+id).value.trim();
+ library.appliedFilters={...library.filters};
+ if(action==='libraryCheck'){
+   for(const [id,field] of Object.entries(librarySettingFields))library[field]=document.querySelector('#'+id).value.trim();
+   library.checked={lookback:Number(library.lookback),cutoff:library.cutoff,round_trip_fee:library.fee,slippage_per_fill:library.slippage};
+ }
+ await refreshLibrary();
+}
+function dhanMessage(text){if(page===8)msg.textContent=text;}
+const dhanActive=contract=>contract&&(!dhan.latest||contract.expiry>dhan.latest);
+const sendDhan=(path,body)=>fetch('/api/dhan-'+path,{method:'POST',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify(body),cache:'no-store',redirect:'error',credentials:'omit'});
+async function dhanApi(path,body){
+ const response=await sendDhan(path,body);
+ const result=await response.json();
+ if(!response.ok)throw Error(result.error);
+ return result;
+}
+function syncDhanOptions(){
+ if(page!==8)return;
+ const options=dhan.contracts.filter(c=>dhanActive(c)&&dhan.filter.toUpperCase().trim().split(/\s+/).every(t=>dhanLabel(c).includes(t)));
+ const active=document.querySelector('#dhanContract');
+ active.innerHTML=dhanOption('',dhan.contracts.length?'Choose an exact option':'Refresh active options first')+
+   options.map(c=>dhanOption(c.security_id,dhanLabel(c))).join('');
+ active.value=options.some(c=>c.security_id===dhan.contractId)?dhan.contractId:'';
+ const saved=document.querySelector('#dhanSaved');
+ saved.innerHTML=dhanOption('',dhan.sessions.length?'Choose a saved session':'No Dhan sessions saved')+
+   dhan.sessions.map(s=>dhanOption(s.id,`${s.session} · ${dhanLabel(s.contract)}`)).join('');
+ saved.value=dhan.sessions.some(s=>String(s.id)===dhan.savedId)?dhan.savedId:'';
+ for(const id of ['dhanDate','dhanRangeStart','dhanRangeEnd'])document.querySelector('#'+id).max=dhan.latest;
+ showDhanCoverage();
+}
+async function refreshDhanSaved(){
+ const result=await dhanApi('coverage',{});
+ dhan.sessions=result.sessions;dhan.latest=result.latest_date;
+ syncDhanOptions();
+ showDhanRange();
+}
+function renderDhan(){
+ screen.innerHTML=top('Dhan 1-Minute','Chart an exact MCX Natural Gas Mini option for completed IST dates.')+
+   card('<div class="row">'+btn('Refresh Active Options','dhanContracts',false)+
+     '<label>Filter options<input id="dhanFilter" placeholder="Expiry, strike, CE/PE or ID" value="'+esc(dhan.filter)+'"></label>'+
+     '<label>Active NATGASMINI option<select id="dhanContract"></select></label>'+field('Trading date (IST)','dhanDate',esc(dhan.date))+
+     '<label>Dhan access token<input type="password" id="dhanToken" autocomplete="off" spellcheck="false" maxlength="4096"></label>'+
+     btn('Load from Dhan','dhanLoad')+'</div>')+
+   card('<div class="row">'+field('Range start (IST)','dhanRangeStart',esc(dhan.rangeStart))+
+     field('Range end (IST)','dhanRangeEnd',esc(dhan.rangeEnd))+
+     '<label><span><input id="dhanRangeDiagnostics" type="checkbox"'+(dhan.rangeDiagnostics?' checked':'')+
+     '> Show date-bound diagnostics</span></label>'+btn('Load Date Range','dhanRange')+
+     '</div><p>Up to five calendar dates, inclusive, for the selected active option.</p><div id="dhanRangeProgress"></div>')+
+   card('<div class="row"><label>Saved Dhan session<select id="dhanSaved"></select></label>'+btn('View Saved Chart','dhanView',false)+'</div>')+
+   card('<h2>Saved Session Coverage</h2><div id="dhanCoverage"></div><p>Observed minute starts only. Internal gaps can reflect no trades or unavailable data. Volume unit unverified.</p>')+
+   card('<h2 id="dhanTitle">Dhan · 1-minute</h2><div id="chartHelp">Choose an active or saved option session.</div>'+
+     '<canvas id="chart" aria-label="Dhan one-minute candlesticks"></canvas><small id="hover"></small><div id="dhanSummary"></div>');
+ syncDhanOptions();
+ showDhanRange();
+ if(dhan.chart)showDhanChart();
+}
+function showDhanCoverage(){
+ const cell=document.querySelector('#dhanCoverage');
+ if(!dhan.sessions.length){cell.innerHTML='<p>No Dhan sessions saved.</p>';return;}
+ cell.innerHTML='<div class="scroll"><table><thead><tr>'+['Contract','Date','Candles','First (IST)','Last (IST)','Internal gaps','Chart']
+   .map(name=>'<th>'+name+'</th>').join('')+'</tr></thead><tbody>'+dhan.sessions.map(s=>{
+     const c=s.coverage;
+     return '<tr>'+[dhanLabel(s.contract),s.session,s.candle_count,c?.first.slice(11,16),c?.last.slice(11,16)]
+       .map(value=>'<td>'+esc(value)+'</td>').join('')+'<td>'+gapCell(c)+'</td><td>'+
+       (c?btn('Open Chart','dhanCoverageView'+Number(s.id),false):'Snapshot incomplete')+'</td></tr>';
+   }).join('')+'</tbody></table></div>';
+}
+const dhanRangeStatus={saved:'Saved',already_saved:'Already saved',no_bars:'No bars returned',invalid:'Incomplete / validation failed',request_failed:'Request failed'};
+const libraryRangeStatus={...dhanRangeStatus,no_bars:'Unavailable',invalid:'Rejected',request_failed:'Unavailable (request failed)'};
+const dhanResolved=result=>result?.status==='saved'||result?.status==='already_saved';
+function dhanRangeDetail(result){
+ if(!result?.diagnostics)return result?.detail||'';
+ const d=result.diagnostics;
+ const details=[result.detail,`fromDate ${d.fromDate} · toDate ${d.toDate}`];
+ if(d.date_counts){
+   const counts=Object.entries(d.date_counts).map(([date,count])=>`${date} (${count})`).join(', ');
+   details.push(counts?`Returned IST dates ${counts}`:'No decodable return timestamps');
+ }
+ if(d.first_ist&&d.last_ist)details.push(`First ${d.first_ist} · Last ${d.last_ist}`);
+ return details.filter(Boolean).join(' · ');
+}
+function showDhanRange(){
+ if((page!==8&&page!==1)||!dhan.range)return;
+ const job=dhan.range;
+ const inLibrary=page===1;
+ const labels=inLibrary?libraryRangeStatus:dhanRangeStatus;
+ const rows=Array.from(job.results,([date,result])=>[date,
+   result?(result.attempted===false?'Not attempted':labels[result.status]):job.running?'Pending':'Outcome unavailable',dhanRangeDetail(result)]);
+ const remaining=rows.filter(([date])=>!dhanResolved(job.results.get(date))).length;
+ const content='<p>'+esc(dhanLabel(job.contract))+' · '+job.done+' of '+job.attemptCount+
+   ' dates processed'+(job.checking?' · Checking '+esc(job.checking):'')+'</p>'+
+   table(['IST date','Result','Details'],rows)+(!job.running&&remaining&&dhanActive(job.contract)?
+     btn(inLibrary?'Open Dhan Loader to Retry':'Retry Unresolved Dates',inLibrary?'nav8':'dhanRetry',false):'');
+ if(inLibrary)document.querySelector('#libraryDhanOutcomes').innerHTML=card('<h2>Latest Dhan range</h2>'+content);
+ else document.querySelector('#dhanRangeProgress').innerHTML=content;
+}
+async function fetchDhanRange(request,retry){
+ const response=await sendDhan('range',request);
+ if(!response.ok)throw Error((await response.json()).error);
+ const reader=response.body.getReader(),decoder=new TextDecoder();
+ let buffer='',complete=false;
+ try{
+   while(true){
+     const {value,done}=await reader.read();
+     if(done)break;
+     buffer+=decoder.decode(value,{stream:true});
+     let next;
+     while((next=buffer.indexOf('\n'))!==-1){
+       const event=JSON.parse(buffer.slice(0,next));buffer=buffer.slice(next+1);
+       if(event.event==='start'){
+         const results=retry?dhan.range.results:new Map();
+         event.dates.forEach(date=>results.set(date,null));
+         dhan.range={contract:event.contract,results,attemptCount:event.dates.length,done:0,checking:'',running:true};
+       }else if(event.event==='checking')dhan.range.checking=event.date;
+       else if(event.event==='result'){
+         dhan.range.results.set(event.date,event);dhan.range.done++;dhan.range.checking='';
+         if(dhanResolved(event)&&!dhan.sessions.some(s=>s.id===event.id)){
+           dhan.sessions.unshift({id:event.id,contract:dhan.range.contract,session:event.date,candle_count:event.candle_count,coverage:event.coverage});
+           syncDhanOptions();
+         }
+       }else if(event.event==='done')complete=true;
+       showDhanRange();
+     }
+   }
+   if(!complete)throw Error('The batch ended early. Retry only unresolved dates.');
+ }finally{
+   reader.releaseLock();
+   if(dhan.range){dhan.range.running=false;dhan.range.checking='';showDhanRange();}
+   if(page===1)refreshLibrary();
+ }
+}
+function showDhanChart(){
+ if(page!==8)return;
+ const x=dhan.chart, cover=x.coverage, s=x.summary;
+ document.querySelector('#dhanTitle').textContent=dhanLabel(x.contract)+' · '+x.session;
+ document.querySelector('#hover').textContent='';
+ candles(x.bars.map(r=>[r[0],...r.slice(1,5).map(price=>Number(price)*100)]),'Dhan · 1-minute · IST',true);
+ document.querySelector('#dhanSummary').innerHTML=
+   '<p>'+esc(cover.first.slice(11,16))+'–'+esc(cover.last.slice(11,16))+' IST returned · '+esc(cover.absent_between)+
+   ' absent minute starts between first and last candle. Gaps can reflect no trades or unavailable data. Full-session coverage is unconfirmed.</p>'+
+   table(['Open','High','Low','Final minute close','Raw volume total'],[[s.open,s.high,s.low,s.final_close,s.volume_raw]])+
+   '<p class="warning">Volume unit unverified</p>'+
+   (cover.gaps.length?'<details><summary>Reported gaps</summary>'+table(['From (IST)','Through (IST)','Minutes'],
+     cover.gaps.map(g=>[g.from.slice(11,16),g.to.slice(11,16),g.minutes]))+'</details>':'');
+}
+async function handleDhan(action){
+ if(dhan.busy)return;
+ dhan.busy=true;
+ try{
+   if(action==='dhanContracts'){
+     dhanMessage('Refreshing the public Dhan instrument master…');
+     const result=await dhanApi('contracts',{});
+     dhan.contracts=result.contracts;dhan.latest=result.latest_date;
+     syncDhanOptions();
+     dhanMessage(result.contracts.length?`${result.contracts.length} active options. Choose the exact contract.`:'No eligible options returned by the current master.');
+     return;
+   }
+   if(action==='dhanRange'||action==='dhanRetry'){
+     const password=document.querySelector('#dhanToken'),token=password.value.trim();password.value='';
+     const retry=action==='dhanRetry';
+     const contract=retry?dhan.range?.contract:dhan.contracts.find(c=>c.security_id===document.querySelector('#dhanContract').value);
+     if(!dhanActive(contract))throw Error('Choose one exact active option.');
+     const {security_id,expiry,strike,side}=contract;
+     const start=document.querySelector('#dhanRangeStart').value,end=document.querySelector('#dhanRangeEnd').value;
+     dhan.rangeDiagnostics=!!document.querySelector('#dhanRangeDiagnostics').checked;
+     if(!retry){dhan.rangeStart=start;dhan.rangeEnd=end;if(!start||!end)throw Error('Choose both range dates.');}
+     const dates=retry?Array.from(dhan.range.results).filter(([,result])=>!dhanResolved(result)).map(([date])=>date):[];
+     if(retry&&!dates.length)throw Error('This range has no unresolved dates.');
+     dhanMessage(retry?'Retrying unresolved dates for the same contract…':'Checking and loading completed IST dates…');
+     try{await fetchDhanRange({security_id,expiry,strike,side,...(retry?{dates}:{start,end}),...(token?{token}:{}),
+       ...(dhan.rangeDiagnostics?{diagnostics:true}:{})},retry);}
+     finally{await refreshDhanSaved().catch(()=>{});}
+     dhanMessage('Date range processed. See the result for each date.');
+     return;
+   }
+   let chart;
+   if(action==='dhanLoad'){
+     const password=document.querySelector('#dhanToken');
+     const token=password.value.trim();password.value='';
+     dhan.contractId=document.querySelector('#dhanContract').value;
+     dhan.date=document.querySelector('#dhanDate').value;
+     const contract=dhan.contracts.find(c=>c.security_id===dhan.contractId);
+     if(!dhanActive(contract)||!dhan.date)throw Error('Choose an exact active option and an IST date.');
+     const {security_id,expiry,strike,side}=contract;
+     dhanMessage('Checking saved data and loading Dhan candles if needed…');
+     chart=await dhanApi('load',{security_id,expiry,strike,side,session:dhan.date,...(token?{token}:{})});
+     if(!dhan.sessions.some(s=>s.id===chart.id)){
+       const {id,contract,session,candle_count,coverage}=chart;
+       dhan.sessions.unshift({id,contract,session,candle_count,coverage});
+     }
+     dhan.savedId=String(chart.id);
+     syncDhanOptions();
+   }else{
+     const prefix='dhanCoverageView';
+     dhan.savedId=action.startsWith(prefix)?action.slice(prefix.length):document.querySelector('#dhanSaved').value;
+     if(!dhan.savedId)throw Error('Choose a saved Dhan session.');
+     dhanMessage('Opening the local Dhan snapshot…');
+     chart=await dhanApi('chart',{id:Number(dhan.savedId)});
+   }
+   dhan.chart=chart;showDhanChart();
+   if(page===8&&action.startsWith('dhanCoverageView'))document.querySelector('#dhanTitle').scrollIntoView?.({block:'nearest'});
+   dhanMessage(chart.cached?'Opened the saved Dhan snapshot.':'Saved the candles returned by Dhan.');
+ }catch(e){dhanMessage(e.message);}finally{dhan.busy=false;}
+}
+function researchMessage(text){if(page===9)msg.textContent=text;}
+async function refreshResearch(){
+ const state=await api('research-state',{});
+ research.sessions=state.sessions;research.runs=state.runs;
+ if(page===9)syncResearchOptions();
+}
+function syncResearchOptions(){
+ const source=document.querySelector('#researchSource'),saved=document.querySelector('#researchSaved');
+ source.innerHTML=dhanOption('',research.sessions.length?'Choose a saved Dhan session':'No saved Dhan sessions')+
+   research.sessions.map(s=>dhanOption(s.id,`${s.session} · ${dhanLabel(s.contract)}`)).join('');
+ source.value=research.sessionId;
+ saved.innerHTML=dhanOption('',research.runs.length?'Choose a research report':'No research reports saved')+
+   research.runs.map(r=>dhanOption(r.id,`#${r.id} · ${r.input.session} · ${dhanLabel(r.input.contract)}`)).join('');
+ saved.value=research.reportId;
+ showResearchCoverage();
+}
+function showResearchCoverage(){
+ const session=research.sessions.find(s=>String(s.id)===research.sessionId);
+ const coverage=document.querySelector('#researchCoverage');
+ if(!session){coverage.textContent='Choose a saved snapshot to see its coverage.';return;}
+ if(!session.first||!session.last){coverage.textContent='This snapshot has no stored candles.';return;}
+ coverage.textContent=`${session.stored_count} stored candles · ${session.first.slice(11,16)}–${session.last.slice(11,16)} IST minute starts. Full-session coverage is unverified.`;
+}
+function chooseResearchSession(value){
+ research.sessionId=value;
+ const session=research.sessions.find(s=>String(s.id)===value);
+ research.cutoff=session?.last?.slice(11,16)||'';
+ document.querySelector('#researchCutoff').value=research.cutoff;
+ showResearchCoverage();
+}
+function renderResearch(){
+ screen.innerHTML=top('Research Backtest','Offline engineering baseline using saved exact-contract Dhan 1-minute snapshots.')+
+   card('<div class="row"><label>Saved Dhan session<select id="researchSource"></select></label>'+
+     '<label>Lookback candles<input id="researchLookback" type="number" min="2" max="60" step="1" value="'+esc(research.lookback)+'"></label>'+
+     '<label>Flat-by cutoff (IST)<input id="researchCutoff" type="time" step="60" value="'+esc(research.cutoff)+'"></label>'+
+     '<label>Round-trip fee (₹ per unit)<input id="researchFee" inputmode="decimal" value="'+esc(research.fee)+'" placeholder="Enter 0 if none"></label>'+
+     '<label>Slippage per fill (₹ per unit)<input id="researchSlippage" inputmode="decimal" value="'+esc(research.slippage)+'" placeholder="Enter 0 if none"></label>'+
+     btn('Run Research Backtest','researchRun')+'</div><p id="researchCoverage"></p>'+
+     '<p>One long trade at most. A completed close above the preceding lookback highs signals a buy at the next contiguous candle open, strictly before the cutoff. The modeled exit uses the cutoff candle open.</p>')+
+   card('<div class="row"><label>Saved research report<select id="researchSaved"></select></label>'+btn('Open Research Report','researchOpen',false)+'</div>')+
+   '<div id="researchReport"></div>';
+ syncResearchOptions();
+ showResearchReport();
+}
+function showResearchReport(){
+ const r=research.report;
+ if(page!==9||!r)return;
+ const c=r.result.coverage,s=r.settings;
+ document.querySelector('#researchReport').innerHTML=card('<h2>Research report #'+esc(r.id)+'</h2><p>'+esc(dhanLabel(r.input.contract))+
+   ' · '+esc(r.input.session)+' · Dhan · 1-minute</p><p>'+esc(c.candle_count)+' contiguous saved candles · '+esc(c.first.slice(11,16))+
+   '–'+esc(c.last.slice(11,16))+' IST minute starts. Full-session coverage is unverified.</p><p>'+esc(s.strategy)+
+   ' · Lookback '+esc(s.lookback)+' · Flat by '+esc(s.cutoff_ist.slice(11,16))+' IST · Round-trip fee ₹'+esc(s.round_trip_fee)+
+   ' · Slippage per fill ₹'+esc(s.slippage_per_fill)+'</p><p>Modeled fills and P&amp;L in ₹ per price unit, without bid/ask data.</p>'+
+   '<p>Net per unit <strong>₹'+esc(r.result.net_per_unit)+'</strong></p><p>Input SHA-256 <code style="overflow-wrap:anywhere">'+esc(r.input_hash)+'</code></p>'+
+   (r.result.trades.length?table(['Signal completed (IST)','Entry (IST)','Modeled buy','Exit (IST)','Modeled sell','Gross','Fee','Slippage total','Net'],
+     r.result.trades.map(t=>[t.signal_completed,t.entry_time,`${t.modeled_entry} (open ${t.entry_bar_open})`,t.exit_time,
+       `${t.modeled_exit} (open ${t.exit_bar_open})`,t.gross_per_unit,t.round_trip_fee,t.total_slippage,t.net_per_unit])):
+     '<p>No eligible breakout before the cutoff.</p>'));
+}
+async function handleResearch(action){
+ if(research.busy)return;
+ research.busy=true;
+ try{
+   if(action==='researchRun'){
+     const source=document.querySelector('#researchSource').value;
+     if(!source)throw Error('Choose a saved Dhan session.');
+     research.sessionId=source;
+     research.lookback=document.querySelector('#researchLookback').value;research.cutoff=document.querySelector('#researchCutoff').value;
+     research.fee=document.querySelector('#researchFee').value.trim();research.slippage=document.querySelector('#researchSlippage').value.trim();
+     if(!research.fee||!research.slippage)throw Error('Enter both costs explicitly. Enter 0 if a cost does not apply.');
+     researchMessage('Checking the saved candles and modeling fills…');
+     const report=await api('research-run',{session_id:Number(source),lookback:Number(research.lookback),cutoff:research.cutoff,
+       round_trip_fee:research.fee,slippage_per_fill:research.slippage});
+     research.report=report;research.reportId=String(report.id);
+     research.runs.unshift({id:report.id,created_at:report.created_at,input:report.input});
+     if(page===9)syncResearchOptions();
+     showResearchReport();
+     researchMessage('Saved research report #'+report.id+'.');
+   }else{
+     research.reportId=document.querySelector('#researchSaved').value;
+     if(!research.reportId)throw Error('Choose a saved research report.');
+     researchMessage('Checking the report against its saved input…');
+     research.report=await api('research-report',{id:Number(research.reportId)});
+     showResearchReport();
+     researchMessage('Opened research report #'+research.report.id+'. Input hash and ledger match.');
+   }
+ }catch(e){researchMessage(e.message);}finally{research.busy=false;}
+}
+const multiFields={multiContract:'contract',multiStart:'start',multiEnd:'end',multiLookback:'lookback',multiCutoff:'cutoff',
+  multiFee:'fee',multiSlippage:'slippage',multiSaved:'reportId'};
+const multiContractKey=c=>[c.security_id,c.expiry,c.strike,c.side].join('|');
+function multiMessage(text){if(page===10)msg.textContent=text;}
+async function refreshMulti(){
+ const x=await api('research-multi-state',{});
+ multi.contracts=x.contracts;multi.reports=x.reports;multi.latest=x.latest_date;
+ if(page===10)syncMultiOptions();
+}
+function syncMultiOptions(){
+ const contracts=document.querySelector('#multiContract'),reports=document.querySelector('#multiSaved');
+ contracts.innerHTML=dhanOption('',multi.contracts.length?'Choose an exact saved option':'No saved Dhan contracts')+
+   multi.contracts.map(c=>dhanOption(multiContractKey(c),dhanLabel(c))).join('');
+ contracts.value=multi.contract;
+ reports.innerHTML=dhanOption('',multi.reports.length?'Choose a combined report':'No combined reports saved')+
+   multi.reports.map(r=>dhanOption(r.id,`#${r.id} · ${r.input.start}–${r.input.end} · ${dhanLabel(r.input.contract)}`)).join('');
+ reports.value=multi.reportId;
+ for(const id of ['multiStart','multiEnd'])document.querySelector('#'+id).max=multi.latest;
+}
+function renderMulti(){
+ screen.innerHTML=top('Multi-session Research','Run the saved Dhan price breakout independently for each completed IST date.')+
+   card('<div class="row"><label>Saved Dhan contract<select id="multiContract"></select></label>'+
+     field('Start (IST)','multiStart',esc(multi.start))+field('End (IST)','multiEnd',esc(multi.end))+
+     '<label>Lookback candles<input id="multiLookback" type="number" min="2" max="60" step="1" value="'+esc(multi.lookback)+'"></label>'+
+     '<label>Flat-by cutoff (IST)<input id="multiCutoff" type="time" step="60" value="'+esc(multi.cutoff)+'"></label>'+
+     '<label>Round-trip fee (₹ per unit)<input id="multiFee" inputmode="decimal" value="'+esc(multi.fee)+'" placeholder="Enter 0 if none"></label>'+
+     '<label>Slippage per fill (₹ per unit)<input id="multiSlippage" inputmode="decimal" value="'+esc(multi.slippage)+'" placeholder="Enter 0 if none"></label>'+
+     btn('Run Multi-session Research','multiRun')+'</div><p>One common cutoff and cost setting applies to every date. Entries use the next contiguous open and exits use the cutoff open within each session.</p>')+
+   card('<div class="row"><label>Saved combined report<select id="multiSaved"></select></label>'+btn('Open Combined Report','multiOpen',false)+'</div>')+
+   '<div id="multiReport"></div>';
+ syncMultiOptions();
+ showMultiReport();
+}
+function showMultiReport(){
+ if(page!==10||!multi.report)return;
+ const r=multi.report,s=r.settings,input=r.input,{summary,days}=r.result;
+ const amount=value=>value??'—';
+ const totals=[summary.requested_sessions,summary.usable_sessions,summary.skipped_sessions,summary.zero_trade_sessions,summary.trade_count,
+   summary.gross_per_unit,summary.fees_per_unit,summary.slippage_per_unit,summary.net_per_unit,summary.cumulative_net_per_unit,
+   summary.max_drawdown_per_unit].map(amount);
+ const outcomes={traded:'Traded',no_trade:'Zero trades',skipped:'Skipped'};
+ const trades=days.flatMap(day=>day.trades.map(t=>[day.session,t.signal_completed,t.entry_time,t.modeled_entry,t.exit_time,t.modeled_exit,
+   t.gross_per_unit,t.round_trip_fee,t.total_slippage,t.net_per_unit]));
+ document.querySelector('#multiReport').innerHTML=
+   card('<h2>Combined report #'+esc(r.id)+'</h2><p>'+esc(dhanLabel(input.contract))+' · '+esc(input.start)+' to '+esc(input.end)+' · Dhan · 1-minute</p>'+
+     '<p>'+esc(s.strategy)+' · Lookback '+esc(s.lookback)+' · Flat by '+esc(s.cutoff)+' IST · Round-trip fee ₹'+esc(s.round_trip_fee)+
+     ' · Slippage per fill ₹'+esc(s.slippage_per_fill)+'</p><p>Modeled prices and P&amp;L in ₹ per price unit, without bid/ask data. '+
+     'Drawdown starts at zero and tracks the cumulative net of closed trades. Full exchange coverage is unverified.</p>'+
+     table(['Requested dates','Usable sessions','Skipped dates','Zero-trade sessions','Trades','Gross','Fees','Slippage','Net','Cumulative net','Max drawdown'],[totals]))+
+   card('<h2>Per-day results</h2>'+table(['IST date','Outcome','Candles','Trades','Gross','Fees','Slippage','Net','Cumulative net','Drawdown'],
+     days.map(d=>[d.session,outcomes[d.status]+(d.reason?' · '+d.reason:''),d.coverage?.candle_count,d.trade_count,d.gross_per_unit,
+       d.fees_per_unit,d.slippage_per_unit,d.net_per_unit,d.cumulative_net_per_unit,d.drawdown_per_unit].map(amount))))+
+   card('<h2>Modeled trade ledger</h2>'+(trades.length?table(['IST date','Signal completed','Entry time','Modeled buy','Exit time','Modeled sell',
+     'Gross','Fee','Slippage','Net'],trades):'<p>No modeled trades closed in this range.</p>'))+
+   card('<details><summary>Snapshot hashes</summary><p>Combined SHA-256 <code style="overflow-wrap:anywhere">'+esc(r.fingerprint)+'</code></p>'+
+     table(['IST date','Snapshot SHA-256'],days.map(d=>[d.session,d.input_hash||'No snapshot']))+'</details>');
+}
+async function handleMulti(action){
+ if(multi.busy)return;
+ multi.busy=true;
+ try{
+   if(action==='multiRun'){
+     for(const [id,field] of Object.entries(multiFields))multi[field]=document.querySelector('#'+id).value.trim();
+     const contract=multi.contracts.find(c=>multiContractKey(c)===multi.contract);
+     if(!contract||!multi.start||!multi.end||!multi.cutoff)throw Error('Choose a saved contract, both dates and an explicit cutoff.');
+     if(!multi.fee||!multi.slippage)throw Error('Enter both costs explicitly. Enter 0 if a cost does not apply.');
+     const {security_id,expiry,strike,side}=contract;
+     multiMessage('Checking saved sessions and modeling fills…');
+     const r=await api('research-multi-run',{security_id,expiry,strike,side,start:multi.start,end:multi.end,
+       lookback:Number(multi.lookback),cutoff:multi.cutoff,round_trip_fee:multi.fee,slippage_per_fill:multi.slippage});
+     multi.report=r;multi.reportId=String(r.id);
+     multi.reports.unshift({id:r.id,created_at:r.created_at,input:r.input});
+     if(page===10)syncMultiOptions();
+     showMultiReport();
+     multiMessage('Saved combined report #'+r.id+'.');
+   }else{
+     multi.reportId=document.querySelector('#multiSaved').value;
+     if(!multi.reportId)throw Error('Choose a saved combined report.');
+     multiMessage('Checking the saved inputs and ledger…');
+     multi.report=await api('research-multi-report',{id:Number(multi.reportId)});
+     showMultiReport();
+     multiMessage('Opened combined report #'+multi.report.id+'. Input hashes and ledger match.');
+   }
+ }catch(e){multiMessage(e.message);}finally{multi.busy=false;}
+}
+const compareFields={compareContract:'contract',compareStart:'start',compareEnd:'end',compareCutoff:'cutoff',
+ compareFee:'fee',compareSlippage:'slippage',compareLookback:'lookback',compareOpeningWindow:'openingWindow',
+ compareOpeningStart:'openingStart',compareReboundLookback:'reboundLookback',compareSaved:'reportId'};
+const compareChoices=[
+ ['close-breakout-v1','Close breakout research v1','Close above the prior N candles’ highest high.'],
+ ['opening-range-v1','Opening-range breakout v1','Close above the frozen high of the first N candles from the configured IST start.'],
+ ['rolling-rebound-v1','Rolling-range rebound v1','Trade below the lowest low of the prior N candles and close above it.']
+];
+function compareMessage(text){if(page===11)msg.textContent=text;}
+async function refreshCompare(){
+ const x=await api('research-compare-state',{});
+ compare.contracts=x.contracts;compare.reports=x.reports;compare.latest=x.latest_date;
+ if(page===11)syncCompareOptions();
+}
+function syncCompareOptions(){
+ const contracts=document.querySelector('#compareContract'),reports=document.querySelector('#compareSaved');
+ contracts.innerHTML=dhanOption('',compare.contracts.length?'Choose an exact saved option':'No saved Dhan contracts')+
+   compare.contracts.map(c=>dhanOption(multiContractKey(c),dhanLabel(c))).join('');
+ contracts.value=compare.contract;
+ reports.innerHTML=dhanOption('',compare.reports.length?'Choose a saved comparison':'No comparisons saved')+
+   compare.reports.map(r=>dhanOption(r.id,`#${r.id} · ${r.input.start}–${r.input.end} · ${dhanLabel(r.input.contract)}`)).join('');
+ reports.value=compare.reportId;
+ for(const id of ['compareStart','compareEnd'])document.querySelector('#'+id).max=compare.latest;
+}
+function renderCompare(){
+ const windows=[inputField('Lookback candles','compareLookback',compare.lookback,'type="number" min="2" max="60" step="1"'),
+   inputField('Opening-range candles','compareOpeningWindow',compare.openingWindow,'type="number" min="1" max="1440" step="1"')+
+   inputField('Opening-range start (IST)','compareOpeningStart',compare.openingStart,'type="time" step="60"'),
+   inputField('Lookback candles','compareReboundLookback',compare.reboundLookback,'type="number" min="1" max="1440" step="1"')];
+ screen.innerHTML=top('Strategy Lab &amp; Compare','Compare price signals on the same eligible saved MCX NATGASMINI sessions.')+
+   card('<div class="row"><label>Exact saved contract<select id="compareContract"></select></label>'+
+     field('Start (IST)','compareStart',esc(compare.start))+field('End (IST)','compareEnd',esc(compare.end))+
+     inputField('Flat-by cutoff (IST)','compareCutoff',compare.cutoff,'type="time" step="60"')+
+     inputField('Round-trip fee per price unit','compareFee',compare.fee,'inputmode="decimal" placeholder="Enter 0 if none"')+
+     inputField('Slippage per fill per price unit','compareSlippage',compare.slippage,'inputmode="decimal" placeholder="Enter 0 if none"')+'</div>')+
+   card('<h2>Strategies</h2><div class="stats">'+compareChoices.map(([id,name,rule],i)=>
+     '<section><label><span><input type="checkbox" id="use-'+id+'"'+(compare.selected.has(id)?' checked':'')+'> '+name+'</span></label>'+
+     '<p>'+rule+'</p>'+windows[i]+'</section>').join('')+'</div><p>One long trade at most per session. Signals use completed candles. '+
+     'Entry uses the next contiguous open before cutoff and exit uses the cutoff open. All strategies use the same costs.</p>'+
+     btn('Run Comparison','compareRun'))+
+   card('<div class="row"><label>Saved comparison<select id="compareSaved"></select></label>'+btn('Open Comparison','compareOpen',false)+'</div>')+
+   '<div id="compareReport"></div>';
+ syncCompareOptions();
+ showCompareReport();
+}
+function showCompareReport(){
+ if(page!==11||!compare.report)return;
+ const report=compare.report,{input,result}=report,{settings,strategies,fill_model}=input;
+ const names=Object.fromEntries(strategies.map(s=>[s.id,s.name]));
+ const status={traded:'Traded',no_trade:'Zero trades',skipped:'Excluded'};
+ const amounts=x=>[x.trade_count,x.gross_per_unit,x.fees_per_unit,x.slippage_per_unit,x.net_per_unit,x.cumulative_net_per_unit];
+ const amountCols=['Trades','Gross','Fees','Slippage','Net','Cumulative net'];
+ const missing=x=>x??'—';
+ const comparisonRows=strategies.map(s=>{
+   const totals=result.strategies[s.id].summary;
+   return [s.name,totals.zero_trade_sessions,...amounts(totals),totals.max_drawdown_per_unit].map(missing);
+ });
+ const dates=result.common_dates;
+ const exclusions=result.excluded_dates.map(d=>[d.session,d.reasons.map(r=>
+   (r.strategy_id?names[r.strategy_id]+' · ':'')+r.reason).join(' | ')]);
+ const strategyCards=strategies.map(s=>{
+   const params=s.parameters;
+   const paramText=params.session_start?`Window ${params.window} candles · Start ${params.session_start} IST`:`Lookback ${params.lookback} candles`;
+   const days=result.strategies[s.id].days;
+   const rows=days.map(d=>[d.session,status[d.status],...amounts(d),d.drawdown_per_unit].map(missing));
+   const trades=days.flatMap(d=>d.trades.map(t=>[d.session,t.signal_completed,t.signal_close,
+     t.breakout_level??t.opening_range_high??t.previous_range_low,t.entry_time,t.entry_bar_open,t.modeled_entry,
+     t.exit_time,t.exit_bar_open,t.modeled_exit,t.gross_per_unit,t.round_trip_fee,t.total_slippage,t.net_per_unit]));
+   return card('<h2>'+esc(s.name)+'</h2><p>'+esc(s.definition)+'</p><p>'+esc(paramText)+'</p>'+
+     table(['IST date','Outcome',...amountCols,'Drawdown'],rows)+
+     '<h3>Modeled trade ledger</h3>'+(trades.length?table(['IST date','Signal completed','Signal close','Signal level','Entry time','Entry open',
+       'Modeled buy','Exit time','Exit open','Modeled sell','Gross','Fee','Slippage','Net'],trades):'<p>No modeled trades closed.</p>'));
+ }).join('');
+ document.querySelector('#compareReport').innerHTML=card('<h2>Comparison #'+esc(report.id)+'</h2><p>'+esc(dhanLabel(input.contract))+
+   ' · '+esc(input.start)+' to '+esc(input.end)+' · '+esc(input.source)+' · '+esc(input.interval_minutes)+'-minute</p>'+
+   '<p>Flat by '+esc(settings.cutoff)+' IST · Round-trip fee ₹'+esc(settings.round_trip_fee)+' · Slippage per fill ₹'+esc(settings.slippage_per_fill)+'</p>'+
+   '<p>'+esc(fill_model.unit)+' Drawdown starts at zero and uses cumulative net on closed trades. Full exchange coverage is unverified.</p>'+
+   table(['Strategy','Zero-trade days',...amountCols,'Max drawdown'],comparisonRows)+
+   '<p>Requested dates '+esc(dates.length+exclusions.length)+' · Common eligible dates '+esc(dates.length)+' · Excluded dates '+esc(exclusions.length)+'</p>'+
+   '<p>'+esc(dates.length?dates.join(', '):'No dates met every selected strategy’s requirements.')+'</p>'+
+   (exclusions.length?table(['Excluded IST date','Reason'],exclusions):''))+
+   strategyCards+card('<details><summary>Fill assumptions and input hashes</summary><p>'+esc(fill_model.version)+'</p><p>'+
+     esc([fill_model.position,fill_model.entry,fill_model.exit,fill_model.costs].join(' '))+'</p>'+
+     '<p>Comparison SHA-256 <code style="overflow-wrap:anywhere">'+esc(report.fingerprint)+'</code></p>'+
+     table(['IST date','Snapshot SHA-256'],Object.entries(result.snapshot_hashes).map(([date,hash])=>[date,hash??'No snapshot']))+'</details>');
+}
+async function handleCompare(action){
+ if(compare.busy)return;
+ compare.busy=true;
+ try{
+   if(action==='compareRun'){
+     for(const [id,field] of Object.entries(compareFields))compare[field]=document.querySelector('#'+id).value.trim();
+     const contract=compare.contracts.find(c=>multiContractKey(c)===compare.contract);
+     if(!contract||!compare.start||!compare.end||!compare.cutoff)throw Error('Choose a saved contract, both dates and an explicit cutoff.');
+     if(!compare.fee||!compare.slippage)throw Error('Enter both costs explicitly. Enter 0 if a cost does not apply.');
+     compare.selected=new Set(compareChoices.map(([id])=>id).filter(id=>document.querySelector('#use-'+id).checked));
+     const parameters={
+       'close-breakout-v1':{lookback:Number(compare.lookback)},
+       'opening-range-v1':{window:Number(compare.openingWindow),session_start:compare.openingStart},
+       'rolling-rebound-v1':{lookback:Number(compare.reboundLookback)}
+     };
+     const strategies=Array.from(compare.selected,id=>({id,parameters:parameters[id]}));
+     if(!strategies.length)throw Error('Select at least one strategy to run.');
+     const {security_id,expiry,strike,side}=contract;
+     compareMessage('Checking the common saved dates and modeling fills…');
+     const r=await api('research-compare-run',{security_id,expiry,strike,side,start:compare.start,end:compare.end,cutoff:compare.cutoff,
+       round_trip_fee:compare.fee,slippage_per_fill:compare.slippage,strategies});
+     compare.report=r;compare.reportId=String(r.id);
+     compare.reports.unshift({id:r.id,created_at:r.created_at,input:r.input});
+     if(page===11)syncCompareOptions();
+     showCompareReport();
+     compareMessage('Saved comparison #'+r.id+'.');
+   }else{
+     compare.reportId=document.querySelector('#compareSaved').value;
+     if(!compare.reportId)throw Error('Choose a saved comparison.');
+     compareMessage('Checking the frozen inputs and modeled ledgers…');
+     compare.report=await api('research-compare-report',{id:Number(compare.reportId)});
+     showCompareReport();
+     compareMessage('Opened comparison #'+compare.report.id+'. Input hashes and ledgers match.');
+   }
+ }catch(e){compareMessage(e.message);}finally{compare.busy=false;}
+}
+const validationField=(label,key,attrs)=>inputField(label,'rv'+key,validation.draft[key],attrs);
+const validationMode=mode=>mode==='exploratory'?'Exploratory':'Fresh holdout';
+const validationDates=['DevStart','DevEnd','HoldStart','HoldEnd'];
+function validationMessage(text){if(page===12)msg.textContent=text;}
+async function refreshValidation(){
+ const x=await api('research-validation-state',{});
+ validation.contracts=x.contracts;validation.plans=x.plans;validation.latest=x.latest_date;
+ if(page===12)syncValidationOptions();
+}
+function syncValidationOptions(){
+ const contracts=document.querySelector('#rvContract'),plans=document.querySelector('#rvSaved');
+ contracts.innerHTML=dhanOption('',validation.contracts.length?'Choose an exact saved option':'No saved Dhan contracts')+
+   validation.contracts.map(c=>dhanOption(multiContractKey(c),dhanLabel(c))).join('');
+ contracts.value=validation.draft.Contract;
+ plans.innerHTML=dhanOption('',validation.plans.length?'Choose a frozen plan':'No validation plans saved')+
+   validation.plans.map(r=>dhanOption(r.id,`#${r.id} · ${validationMode(r.plan.mode)} · ${r.plan.holdout.start}–${r.plan.holdout.end}${r.has_report?' · Report saved':''}`)).join('');
+ plans.value=validation.selected;
+ for(const id of validationDates)document.querySelector('#rv'+id).max=validation.latest;
+}
+function showValidationStrategy(){
+ const opening=validation.draft.Strategy==='opening-range-v1';
+ document.querySelector('#rvOpeningStart').parentElement.hidden=!opening;
+ document.querySelector('#rvWindow').max=validation.draft.Strategy==='close-breakout-v1'?60:1440;
+ document.querySelector('#rvWindow').min=validation.draft.Strategy==='close-breakout-v1'?2:1;
+}
+function renderValidation(){
+ const integer='type="number" min="1" step="1"',decimal='inputmode="decimal"';
+ const dateFields=(key)=>field('Start (IST)','rv'+key+'Start',esc(validation.draft[key+'Start']))+
+   field('End (IST)','rv'+key+'End',esc(validation.draft[key+'End']))+
+   validationField('Minimum eligible days',key+'Days',integer)+validationField('Minimum closed trades',key+'Trades',integer);
+ screen.innerHTML=top('Research Validation','Choose one strategy using development data. Freeze a plan before evaluating its later holdout.')+
+   card('<h2>Development</h2><div class="row"><label>Exact saved contract<select id="rvContract"></select></label>'+dateFields('Dev')+'</div>'+
+     '<div class="row"><label>Strategy version<select id="rvStrategy">'+compareChoices.map(([id,name])=>dhanOption(id,name)).join('')+'</select></label>'+
+     validationField('Window candles','Window',integer)+validationField('Opening range start (IST)','OpeningStart','type="time"')+
+     validationField('Flat-by cutoff (IST)','Cutoff','type="time"')+validationField('Base round-trip fee','Fee',decimal)+
+     validationField('Base slippage per fill','Slippage',decimal)+btn('Preview Development','validationPreview',false)+'</div>'+
+     '<p>Preview uses development prices only and records those dates as seen. All amounts are per price unit.</p><div id="rvPreview"></div>')+
+   card('<h2>Holdout plan</h2><div class="row">'+dateFields('Hold')+validationField('Stress round-trip fee','StressFee',decimal)+
+     validationField('Stress slippage per fill','StressSlippage',decimal)+'</div><p>Stress must raise at least one cost while keeping both at or above base.</p>'+
+     '<div class="row">'+validationField('Minimum base net','BaseNet',decimal)+validationField('Minimum stress net','StressNet',decimal)+
+     validationField('Maximum drawdown in either scenario','Drawdown',decimal)+
+     validationField('Maximum losing streak in either scenario','Streak','type="number" min="0" step="1"')+'</div>'+
+     '<div class="row"><label>Plan type<select id="rvMode">'+dhanOption('fresh','Fresh holdout')+dhanOption('exploratory','Exploratory')+'</select></label>'+
+     validationField('Previously viewed IST dates','Seen','placeholder="YYYY-MM-DD, YYYY-MM-DD"')+'</div>'+
+     '<p>Dec 10–11, 2026 are already-seen engineering dates. Declare any other dates viewed in charts, used to tune settings, or inspected outside the tracked research flows. '+
+     'Overlapping previously evaluated holdouts require a new Exploratory plan.</p>'+
+     '<label><span><input type="checkbox" id="rvAttested"'+(validation.attested?' checked':'')+'> I have declared the other dates I already viewed or used.</span></label><p>'+
+     btn('Freeze Plan','validationFreeze')+'</p>')+
+   card('<div class="row"><label>Frozen validation plans<select id="rvSaved"></select></label>'+btn('Open Frozen Plan','validationOpen',false)+'</div>')+
+   '<div id="rvPlan"></div><div id="rvReport"></div>';
+ document.querySelector('#rvStrategy').value=validation.draft.Strategy;
+ document.querySelector('#rvMode').value=validation.draft.Mode;
+ syncValidationOptions();showValidationStrategy();showValidationPreview();showValidationRecord();
+}
+function validationScenario(label,data,withLedger){
+ const s=data.summary,display=value=>value??'—';
+ const dayAmount=d=>[d.trade_count,d.gross_per_unit,d.fees_per_unit,d.slippage_per_unit,d.net_per_unit,
+   d.cumulative_net_per_unit,d.drawdown_per_unit,d.losing_streak].map(display);
+ const status={traded:'Traded',no_trade:'Zero trades',skipped:'Excluded'};
+ const summary=table(['Eligible days','Closed trades','Zero-trade days','Gross','Fees','Slippage','Net','Max drawdown','Longest losing streak'],
+   [[s.usable_sessions,s.trade_count,s.zero_trade_sessions,s.gross_per_unit,s.fees_per_unit,s.slippage_per_unit,s.net_per_unit,
+     s.max_drawdown_per_unit,s.longest_losing_streak].map(display)]);
+ const days=table(['IST date','Outcome','Trades','Gross','Fees','Slippage','Net','Cumulative net','Drawdown','Losing streak'],
+   data.days.map(d=>[d.session,status[d.status],...dayAmount(d)]));
+ const trades=data.days.flatMap(d=>d.trades.map(t=>[d.session,t.signal_completed,t.entry_time,t.modeled_entry,t.exit_time,
+   t.modeled_exit,t.gross_per_unit,t.round_trip_fee,t.total_slippage,t.net_per_unit]));
+ const ledger=withLedger?'<details><summary>Modeled trade ledger</summary>'+(trades.length?
+   table(['IST date','Signal completed','Entry time','Modeled buy','Exit time','Modeled sell','Gross','Fee','Slippage','Net'],trades):
+   '<p>No closed trades.</p>')+'</details>':'';
+ return '<h3>'+label+'</h3>'+summary+days+ledger;
+}
+function validationCoverage(data){
+ return table(['IST date','Coverage','Candles','First (IST)','Last (IST)','Price snapshot SHA-256'],data.coverage.map(d=>[
+   d.session,d.reasons.length?d.reasons.join(' '):'Eligible · observed coverage',d.coverage?.candle_count,
+   d.coverage?.first.slice(11,16),d.coverage?.last.slice(11,16),d.snapshot_hash??'—']));
+}
+const validationParams=s=>s.parameters.session_start?`${s.parameters.window} opening candles from ${s.parameters.session_start} IST`:
+ `${s.parameters.lookback} lookback candles`;
+const validationCosts=x=>`Round-trip fee ₹${x.round_trip_fee} · Slippage per fill ₹${x.slippage_per_fill}`;
+function showValidationPreview(){
+ if(page!==12)return;
+ const p=validation.preview;
+ const box=document.querySelector('#rvPreview');
+ if(!p){box.innerHTML='';return;}
+ const {contract,strategies,settings}=p.input,s=strategies[0];
+ box.innerHTML='<h3>Development preview</h3><p>'+esc(dhanLabel(contract))+' · '+esc(s.name)+' · '+esc(validationParams(s))+
+   ' · Flat by '+esc(settings.cutoff)+' IST</p>'+validationCoverage(p)+
+   validationScenario('Base · '+esc(validationCosts(settings)),p.scenarios.base,false);
+}
+function showValidationRecord(){
+ if(page!==12)return;
+ const r=validation.current;
+ const panel=document.querySelector('#rvPlan'), report=document.querySelector('#rvReport');
+ if(!r){panel.innerHTML='';report.innerHTML='';return;}
+ const p=r.plan,s=p.strategies[0],lo=p.thresholds;
+ panel.innerHTML=card('<h2>Frozen plan #'+esc(r.id)+' · '+validationMode(p.mode)+'</h2><p>'+esc(dhanLabel(p.contract))+
+   ' · '+esc(p.source)+' · '+esc(p.interval_minutes)+'-minute</p><p>'+esc(s.name)+' · '+esc(validationParams(s))+' · Flat by '+esc(p.settings.cutoff)+' IST</p><p>'+esc(s.definition)+'</p>'+
+   table(['Window','First IST date','Last IST date','Minimum eligible days','Minimum closed trades'],
+     [['Development',p.development.start,p.development.end,p.development.min_days,p.development.min_trades],
+      ['Holdout',p.holdout.start,p.holdout.end,p.holdout.min_days,p.holdout.min_trades]])+
+   '<p>Base · '+esc(validationCosts(p.settings))+'</p><p>Stress · '+esc(validationCosts(p.stress))+'</p>'+
+   table(['Minimum base net','Minimum stress net','Maximum drawdown','Maximum losing streak'],[[lo.min_base_net,lo.min_stress_net,lo.max_drawdown,lo.max_losing_streak]])+
+   '<details><summary>Frozen eligibility and fill assumptions</summary><p>'+esc(Object.values(p.eligibility).join(' '))+'</p><p>'+
+   esc(Object.values(p.fill_model).join(' '))+'</p><p>Declared dates '+esc(p.declared_seen_dates.join(', ')||'None')+'</p></details>'+
+   '<p>Plan SHA-256 <code style="overflow-wrap:anywhere">'+esc(r.plan_hash)+'</code></p>'+
+   (r.has_report?btn('Reopen Report','validationReport',false):btn('Evaluate Frozen Holdout','validationEvaluate')));
+ const saved=validation.report;
+ if(!saved||saved.id!==r.id){report.innerHTML='';return;}
+ const result=saved.result;
+ const checkTable=checks=>table(['Frozen check','Observed','Requirement','Result'],checks.map(c=>
+   [c.label,c.actual,`${c.bound} ${c.limit}`,c.met?'Met':'Missed']));
+ report.innerHTML=card('<h2>'+esc(result.verdict)+' · '+validationMode(p.mode)+'</h2><p>'+esc(result.reason)+'</p>'+
+   '<p>Modeled research evidence only. Paper and live clearance require separate review. OHLC provides no bid/ask prices. '+
+   'Drawdown starts at zero. A break-even or winning trade ends a losing streak. Days without trades leave the streak unchanged.</p>'+
+   checkTable(result.sample_checks)+(result.performance_checks.length?checkTable(result.performance_checks):'<p>Performance thresholds were not evaluated.</p>')+
+   '<p>Holdout input SHA-256 <code style="overflow-wrap:anywhere">'+esc(saved.input_hash)+'</code></p>')+
+   card('<h2>Holdout coverage</h2>'+validationCoverage(result.holdout)+
+     validationScenario('Base · '+esc(validationCosts(p.settings)),result.holdout.scenarios.base,true)+
+     validationScenario('Stress · '+esc(validationCosts(p.stress)),result.holdout.scenarios.stress,true))+
+   card('<details><summary>Development coverage and results</summary>'+validationCoverage(result.development)+
+     validationScenario('Base',result.development.scenarios.base,true)+validationScenario('Stress',result.development.scenarios.stress,true)+'</details>');
+}
+function validationRequest(freeze){
+ const draft=validation.draft;
+ for(const key of Object.keys(draft))draft[key]=document.querySelector('#rv'+key).value.trim();
+ const c=validation.contracts.find(x=>multiContractKey(x)===draft.Contract);
+ if(!c)throw Error('Choose an exact saved contract.');
+ const {security_id,expiry,strike,side}=c;
+ const window=key=>({start:draft[key+'Start'],end:draft[key+'End'],min_days:Number(draft[key+'Days']),min_trades:Number(draft[key+'Trades'])});
+ const parameters=draft.Strategy==='opening-range-v1'?{window:Number(draft.Window),session_start:draft.OpeningStart}:
+   {lookback:Number(draft.Window)};
+ const preview={security_id,expiry,strike,side,development:window('Dev'),cutoff:draft.Cutoff,round_trip_fee:draft.Fee,
+   slippage_per_fill:draft.Slippage,strategy:{id:draft.Strategy,parameters}};
+ if(!freeze)return preview;
+ if(!draft.Streak)throw Error('Enter an explicit maximum losing streak.');
+ return {...preview,holdout:window('Hold'),stress:{round_trip_fee:draft.StressFee,slippage_per_fill:draft.StressSlippage},
+   thresholds:{min_base_net:draft.BaseNet,min_stress_net:draft.StressNet,max_drawdown:draft.Drawdown,max_losing_streak:Number(draft.Streak)},
+   mode:draft.Mode,attested:!!document.querySelector('#rvAttested').checked,seen_dates:draft.Seen.split(/[\s,]+/).filter(Boolean)};
+}
+async function handleValidation(action){
+ if(validation.busy)return;
+ validation.busy=true;
+ try{
+   if(action==='validationPreview'){
+     validationMessage('Checking development only…');
+     validation.preview=await api('research-validation-preview',validationRequest(false));
+     showValidationPreview();validationMessage('Development preview ready.');return;
+   }
+   if(action==='validationFreeze'){
+     const r=await api('research-validation-freeze',validationRequest(true));
+     validation.current=r;validation.report=null;validation.selected=String(r.id);
+     await refreshValidation();showValidationRecord();validationMessage('Frozen validation plan #'+r.id+'.');return;
+   }
+   if(action==='validationOpen'){
+     validation.selected=document.querySelector('#rvSaved').value;
+     if(!validation.selected)throw Error('Choose a frozen plan.');
+     validation.current=await api('research-validation-plan',{id:Number(validation.selected)});
+     validation.report=null;showValidationRecord();validationMessage('Opened frozen validation plan #'+validation.selected+'.');return;
+   }
+   const r=await api('research-validation-'+(action==='validationEvaluate'?'evaluate':'report'),{id:validation.current.id});
+   validation.current={...validation.current,has_report:true};validation.report=r;
+   await refreshValidation();showValidationRecord();
+   validationMessage(action==='validationEvaluate'?'Saved validation report · '+r.result.verdict:'Reopened validation report. Input hashes, ledger and verdict match.');
+ }catch(e){validationMessage(e.message);}finally{validation.busy=false;}
+}
+const paperField=(label,key,attrs)=>inputField(label,'pr'+key,paper.draft[key],attrs);
+const paperTerminal=new Set(['completed','stopped','blocked']);
+function paperMessage(text){if(page===13)msg.textContent=text;}
+async function refreshPaper(){
+ const x=await api('research-paper-state',{});
+ paper.sessions=x.sessions;paper.replays=x.replays;
+ if(page===13)syncPaperOptions();
+}
+function syncPaperOptions(){
+ const sessions=document.querySelector('#prSession'),replays=document.querySelector('#prSaved');
+ sessions.innerHTML=dhanOption('',paper.sessions.length?'Choose an exact saved session':'No saved Dhan sessions')+
+   paper.sessions.map(s=>dhanOption(s.id,`${s.session} · ${dhanLabel(s.contract)}`)).join('');
+ sessions.value=paper.draft.Session;
+ replays.innerHTML=dhanOption('',paper.replays.length?'Choose a saved paper replay':'No paper replays saved')+
+   paper.replays.map(r=>dhanOption(r.id,`#${r.id} · ${r.input.session} · ${dhanLabel(r.input.contract)}`)).join('');
+ replays.value=paper.selected;
+}
+function showPaperStrategy(){
+ document.querySelector('#prOpeningStart').parentElement.hidden=paper.draft.Strategy!=='opening-range-v1';
+ document.querySelector('#prWindow').max=paper.draft.Strategy==='close-breakout-v1'?60:1440;
+ document.querySelector('#prWindow').min=paper.draft.Strategy==='close-breakout-v1'?2:1;
+}
+function renderPaper(){
+ const decimal='inputmode="decimal"';
+ screen.innerHTML=top('Offline Paper Replay','PAPER / SIMULATED · Historical engineering only. Dec 10–11 research validation remains INSUFFICIENT DATA.')+
+   card('<div class="row"><label>Exact saved session<select id="prSession"></select></label>'+
+     '<label>Strategy version<select id="prStrategy">'+compareChoices.map(([id,name])=>dhanOption(id,name)).join('')+'</select></label>'+
+     paperField('Window candles','Window','type="number" step="1"')+paperField('Opening range start (IST)','OpeningStart','type="time"')+
+     paperField('Flat-by cutoff (IST)','Cutoff','type="time"')+paperField('Round-trip fee per price unit','Fee',decimal)+
+     paperField('Slippage per fill per price unit','Slippage',decimal)+paperField('Session loss limit per price unit','Limit',decimal)+
+     btn('Start Replay','paperStart')+'</div><p>Start freezes the setup and pauses at the first event. Step advances one open or completed candle.</p>')+
+   card('<div class="row"><label>Saved replay<select id="prSaved"></select></label>'+btn('Open and Verify','paperOpen',false)+
+     '<label>Playback pace<select id="prPace">'+dhanOption('0','Fast')+dhanOption('350','Watch events')+'</select></label></div>')+
+   '<div id="prControl"></div><div id="prDetail"></div>';
+ document.querySelector('#prStrategy').value=paper.draft.Strategy;
+ document.querySelector('#prPace').value=paper.draft.Pace;
+ syncPaperOptions();showPaperStrategy();showPaper();
+}
+function showPaper(){
+ if(page!==13)return;
+ const run=paper.current, controls=document.querySelector('#prControl'), detail=document.querySelector('#prDetail');
+ if(!run){controls.innerHTML='';detail.innerHTML='';return;}
+ const s=run.state,p=run.plan, amount=t=>[t.gross_per_unit,t.round_trip_fee,t.total_slippage,t.net_per_unit];
+ const done=paperTerminal.has(s.status), unresolved=done&&s.position;
+ const result=s.status==='running'&&!paper.playing?'Ready to resume':s.status;
+ const status='<h2>PAPER / SIMULATED · Replay #'+esc(run.id)+'</h2><p>'+esc(dhanLabel(run.metadata.contract))+
+   ' · '+esc(run.metadata.session)+' · '+esc(run.metadata.source)+' · '+esc(run.metadata.interval_minutes)+'-minute</p>'+
+   '<p><strong>'+esc(result)+'</strong> · Cursor '+esc(s.cursor)+' / '+esc(p.cutoff_index*2+1)+
+   ' · Simulated IST '+esc(s.clock||'Before first open')+'</p>';
+ controls.innerHTML=card(status+(paper.stopping?'<p>Stopping replay…</p>':done?'':'<div class="row">'+(paper.playing?btn('Pause','paperPause'):
+   btn('Resume','paperResume')+(s.status==='running'?btn('Pause','paperPause',false):''))+
+   (s.status==='paused'?btn('Step One Event','paperStep',false):'')+btn('Stop Replay','paperStop',false)+'</div>'));
+ const position=unresolved?'Unresolved long · no exit modeled':s.position?'Simulated long':'Flat';
+ const entry=s.position?' · Modeled buy '+s.position.modeled_entry+' at '+s.position.entry_time:'';
+ const costs=`Round-trip fee ₹${p.settings.round_trip_fee} · Slippage per fill ₹${p.settings.slippage_per_fill}`;
+ const values=run.events.map(e=>[e.at,e.kind,e.reason,Array.isArray(e.price)?'O/H/L/C '+e.price.join(' / '):
+   e.price??e.fill?.modeled_entry??e.trade?.modeled_exit??e.signal?.signal_close??e.net_per_unit??'']);
+ detail.innerHTML=card('<h2>Position and modeled ledger</h2><p><strong>'+esc(position)+'</strong>'+esc(entry)+'</p>'+
+   '<p>'+esc(s.pending?'Pending simulated entry for '+s.pending.signal_completed:'No pending entry.')+'</p>'+
+   '<p>'+esc(p.strategy.name)+' · '+esc(validationParams(p.strategy))+' · Flat by '+esc(p.settings.cutoff)+' IST</p><p>'+esc(costs)+
+   ' · Limit ₹'+esc(p.risk.loss_limit)+' per price unit</p><p>'+esc(p.risk.rule)+'</p>'+
+   (s.risk_trigger?'<p class="warning">'+esc(s.risk_trigger.reason)+' Modeled net '+esc(s.risk_trigger.net_per_unit)+'</p>':'')+
+   '<p>Stop is terminal. It cancels pending entries, and a filled position stays unresolved without an invented sale. '+
+   'Continuity follows simulated IST time. A historical pause has no wall-clock timeout.</p>'+
+   (s.trades.length?table(['Signal completed','Entry','Modeled buy','Exit','Modeled sell','Gross/unit','Fee/unit','Slippage/unit','Net/unit'],
+     s.trades.map(t=>[t.signal_completed,t.entry_time,t.modeled_entry,t.exit_time,t.modeled_exit,...amount(t)])):'<p>No closed trade.</p>')+
+   (s.parity?'<p>'+esc(s.parity.reason)+'</p>':''))+
+   card('<h2>Recent replay events</h2>'+table(['Simulated IST','Event','Decision','Observed or modeled price'],values))+
+   card('<details><summary>Frozen replay provenance</summary><p>'+esc(p.purpose)+'</p><p>'+esc(p.strategy.definition)+'</p><p>'+
+     esc(Object.values(p.fill_model).join(' '))+'</p><p>Input SHA-256 <code style="overflow-wrap:anywhere">'+esc(run.input_hash)+
+     '</code></p><p>Plan SHA-256 <code style="overflow-wrap:anywhere">'+esc(run.plan_hash)+'</code></p>'+
+     (s.parity?.backtest_ledger_hash?'<p>Backtest ledger SHA-256 <code style="overflow-wrap:anywhere">'+esc(s.parity.backtest_ledger_hash)+'</code></p>':'')+
+     (run.verified?'<p>Frozen inputs, event history, cursor, position and ledger verified.</p>':'')+'</details>');
+}
+function haltPaper(){
+ paper.playing=false;paper.generation++;
+ if(paper.timer!==null)clearTimeout(paper.timer);
+ paper.timer=null;
+}
+function acceptPaper(run){
+ if(paper.current?.id===run.id&&run.state.revision>=paper.current.state.revision)paper.current=run;
+}
+function paperControl(command){
+ const run=paper.current;
+ return api('research-paper-control',{id:run.id,revision:run.state.revision,command});
+}
+function schedulePaper(){
+ if(!paper.playing||page!==13||paper.current?.state.status!=='running')return;
+ const generation=paper.generation;
+ paper.timer=setTimeout(async()=>{
+   paper.timer=null;
+   if(!paper.playing||generation!==paper.generation)return;
+   const pending=paperControl('tick');paper.tick=pending;
+   try{
+     const run=await pending;acceptPaper(run);
+     if(paperTerminal.has(run.state.status)){haltPaper();paperMessage(run.events.at(-1)?.reason||'Replay ended.');}
+   }catch(e){haltPaper();paperMessage(e.message);}
+   finally{if(paper.tick===pending)paper.tick=null;showPaper();}
+   if(generation===paper.generation)schedulePaper();
+ },Number(paper.draft.Pace));
+}
+function paperStartRequest(){
+ const d=paper.draft;
+ for(const key of Object.keys(d))d[key]=document.querySelector('#pr'+key).value.trim();
+ const s=paper.sessions.find(x=>String(x.id)===d.Session);
+ if(!s)throw Error('Choose an exact saved session.');
+ const {security_id,expiry,strike,side}=s.contract;
+ const parameters=d.Strategy==='opening-range-v1'?{window:Number(d.Window),session_start:d.OpeningStart}:{lookback:Number(d.Window)};
+ return {session_id:s.id,session:s.session,security_id,expiry,strike,side,strategy:{id:d.Strategy,parameters},
+   cutoff:d.Cutoff,round_trip_fee:d.Fee,slippage_per_fill:d.Slippage,loss_limit:d.Limit};
+}
+async function handlePaper(action){
+ if(paper.stopping)return;
+ if(action==='paperStop'&&paper.current){
+   paper.stopping=true;haltPaper();showPaper();
+   try{
+     const run=await paperControl('stop');acceptPaper(run);paperMessage(run.events.at(-1)?.reason||'Replay stopped.');
+   }catch(e){paperMessage(e.message);}finally{paper.stopping=false;showPaper();}
+   return;
+ }
+ if(paper.busy)return;
+ paper.busy=true;
+ try{
+   if(action==='paperStart'||action==='paperOpen'){
+     haltPaper();if(paper.tick)await paper.tick.catch(()=>{});
+     if(action==='paperStart'){
+       paper.current=await api('research-paper-start',paperStartRequest());paper.selected=String(paper.current.id);
+       await refreshPaper();paperMessage('Replay started paused before the first open.');
+     }else{
+       paper.selected=document.querySelector('#prSaved').value;
+       if(!paper.selected)throw Error('Choose a saved paper replay.');
+       paperMessage('Verifying the selected replay and its event journal…');
+       paper.current=await api('research-paper-view',{id:Number(paper.selected)});
+       paperMessage('Reopened and verified the frozen replay and journal.');
+     }
+   }else if(action==='paperPause'){
+     haltPaper();if(paper.tick)await paper.tick.catch(()=>{});
+     if(!paperTerminal.has(paper.current.state.status))acceptPaper(await paperControl('pause'));
+     paperMessage('Playback paused.');
+   }else if(action==='paperResume'){
+     const generation=paper.generation;
+     const run=await paperControl('resume');acceptPaper(run);
+     if(page===13&&generation===paper.generation&&paper.current.state.status==='running'){
+       paper.playing=true;paperMessage('Playing saved events in simulated IST order.');schedulePaper();
+     }
+   }else{
+     const run=await paperControl('step');acceptPaper(run);paperMessage(run.events.at(-1)?.reason||'Advanced one event.');
+   }
+   showPaper();
+ }catch(e){paperMessage(e.message);}finally{paper.busy=false;}
+}
+const liveField=(label,key,attrs)=>inputField(label,'lp'+key,live.draft[key],attrs);
+function liveMessage(text){if(page===14)msg.textContent=text;}
+function showLiveStrategy(){
+ document.querySelector('#lpOpeningStart').parentElement.hidden=live.draft.Strategy!=='opening-range-v1';
+ document.querySelector('#lpWindow').min=live.draft.Strategy==='close-breakout-v1'?2:1;
+ document.querySelector('#lpWindow').max=live.draft.Strategy==='close-breakout-v1'?60:1440;
+}
+function renderLive(){
+ const decimal='inputmode="decimal"',time='type="time"',integer='type="number" min="1" step="1"';
+ screen.innerHTML=top('Live-Data Paper','PAPER ONLY / UNVALIDATED STRATEGY · Research Validation remains INSUFFICIENT DATA.')+
+   card('<h2>Manual start</h2><div class="row">'+liveField('Security ID','Id','inputmode="numeric"')+
+     field('Expiry','lpExpiry',esc(live.draft.Expiry))+liveField('Strike','Strike',decimal)+
+     '<label>Side<select id="lpSide">'+dhanOption('CE','CE')+dhanOption('PE','PE')+'</select></label>'+
+     '<label>Feed transport<select id="lpTransport">'+dhanOption('websocket','WebSocket')+dhanOption('rest_quote','REST Quote Poll (1.0 s)')+'</select></label>'+
+     '<label>Strategy version<select id="lpStrategy">'+compareChoices.map(([id,name])=>dhanOption(id,name)).join('')+'</select></label>'+
+     liveField('Window candles','Window',integer)+liveField('Opening range start (IST)','OpeningStart',time)+'</div>'+ 
+     '<div class="row">'+liveField('Session start (IST)','Start',time)+liveField('Session end (IST)','End',time)+
+     liveField('Cutoff (IST)','Cutoff',time)+liveField('Round-trip fee per price unit','Fee',decimal)+
+     liveField('Slippage per fill','Slippage',decimal)+liveField('Session loss limit','Limit',decimal)+
+     liveField('Max trade age (seconds)','Age',integer+' max="120"')+liveField('Observation window (seconds)','Observation',integer+' max="20"')+'</div>'+ 
+     '<p>Fill prices use fresh observed trades with an explicit time and basis.</p>'+
+     '<div class="row"><label>Dhan client ID<input id="lpClient" type="password" autocomplete="off" spellcheck="false" maxlength="64"></label>'+
+     '<label>Dhan access token<input id="lpToken" type="password" autocomplete="off" spellcheck="false" maxlength="4096"></label></div>'+
+     '<label><span><input id="lpConfirmed" type="checkbox"> Start an unvalidated, paper-only simulation using the current market feed.</span></label>'+
+     '<div id="lpActions"></div>')+
+   card('<div class="row"><label>Saved live-data paper run<select id="lpSaved"></select></label>'+btn('Open Saved Audit','liveOpen',false)+'</div>')+
+   '<div id="lpDetail"></div>';
+ document.querySelector('#lpStrategy').value=live.draft.Strategy;
+ document.querySelector('#lpSide').value=live.draft.Side;
+ const transport=document.querySelector('#lpTransport');
+ transport.value=live.draft.Transport;
+ transport.addEventListener('change',()=>{live.draft.Transport=transport.value;syncLive();});
+ showLiveStrategy();syncLive();
+}
+function syncLive(){
+ if(page!==14)return;
+ const select=document.querySelector('#lpSaved');
+ select.innerHTML=dhanOption('',live.runs.length?'Choose a saved run':'No live-data paper runs saved')+
+   live.runs.map(r=>dhanOption(r.id,`#${r.id} · ${r.session} · ${dhanLabel(r.contract)}`)).join('');
+ select.value=live.selected;
+ const quoteSelected=live.draft.Transport==='rest_quote';
+ const info=quoteSelected?'REST Quote Poll uses NATGASMINI 375 CE, expiry 2026-12-23, security ID 586795.':
+   (live.available===false?'Dhan feed unavailable. Install the supported websockets dependency.':live.provider);
+ const reconnect=live.current?.id===live.active&&live.current?.state.connected&&live.current?.plan.transport!=='rest_quote'?
+   btn('Test Feed Reconnect','liveReconnect',false):'';
+ document.querySelector('#lpActions').innerHTML='<p>'+esc(info)+'</p>'+(live.active?'<div class="row">'+btn('Stop Live Paper','liveStop')+reconnect+'</div>':
+   (live.available===true||(quoteSelected&&live.available===false)?btn('Start Live Paper','liveStart'):''));
+ showLive();
+}
+function showLive(){
+ if(page!==14)return;
+ const box=document.querySelector('#lpDetail'),r=live.current;
+ if(!r){box.innerHTML='';return;}
+ const s=r.state,p=r.plan,trade=s.trades.at(-1),entry=s.position?.entry;
+ const transport=s.transport;
+ const feedEvidence=p.transport==='rest_quote'?'<p>REST quotes received '+esc(transport?.quote_responses??0)+
+   ' · Last bid-ask spread '+esc(transport?.last_quote?.bid_ask_spread_price_units??'unknown')+'</p>':
+   (transport?'<p>WebSocket connections '+esc(transport.connections)+' · Last ping/pong sample '+esc(transport.last_pong?.sampled_at??'none')+'</p>':'');
+ const position=s.position?(s.active?'Simulated long':'Unresolved simulated long'):'Flat';
+ const action=s.pending?'Waiting for a fresh observation by '+s.pending.deadline:s.position&&s.active?'Waiting for a defensible cutoff observation':'No pending action.';
+ const rows=r.events.map(e=>[e.at,e.kind,e.reason,e.position?.entry.observed_price??e.trade?.exit.observed_price??e.net_per_unit]);
+ const fill=(o,label,price)=>[label,o.trade_at,o.observed_at,o.observed_price,price,o.basis];
+ const fills=trade?[fill(trade.entry,'Modeled buy',trade.modeled_entry),fill(trade.exit,'Modeled sell',trade.modeled_exit)]:
+   (entry?[fill(entry,'Modeled buy',s.position.modeled_entry)]:[]);
+ box.innerHTML=card('<h2>PAPER ONLY / UNVALIDATED STRATEGY · #'+esc(r.id)+'</h2><p>'+esc(dhanLabel(p.contract))+
+   ' · '+esc(p.session)+' · '+esc(p.transport_mode==='injected-test'?'Local test feed':p.source)+'</p><p>Feed status <strong>'+esc(s.feed)+'</strong> · Last market trade '+
+   esc(s.last_trade?.trade_at??'none')+' · Received '+esc(s.last_trade?.observed_at??'none')+'</p><p><strong>'+esc(position)+'</strong> · '+esc(action)+'</p>'+
+   feedEvidence+
+   '<p>'+esc(p.strategy.name)+' · '+esc(validationParams(p.strategy))+' · Session '+esc(p.start)+'–'+esc(p.end)+' IST · Cutoff '+
+   esc(p.settings.cutoff)+' IST</p><p>'+esc(validationCosts(p.settings))+' · Loss limit ₹'+esc(p.risk.loss_limit)+' per price unit</p>'+
+   '<p>Max trade age '+esc(p.max_age)+' seconds · Observation window '+esc(p.observation_window)+' seconds</p>'+
+   (s.risk_trigger?'<p class="warning">'+esc(s.risk_trigger.reason)+'</p>':'')+
+   (trade?table(['Gross per unit','Fee per unit','Slippage per unit','Net per unit'],
+     [[trade.gross_per_unit,trade.round_trip_fee,trade.total_slippage,trade.net_per_unit]]):'<p>No closed simulated trade.</p>')+
+   (fills.length?table(['Action','Trade time (IST)','Observation (IST)','Observed price','Modeled fill','Basis'],fills):''))+
+   card('<h2>Recent decisions</h2>'+table(['IST time','Event','Reason','Price or net per unit'],rows)+
+     (s.active?'':btn('Export Verified Audit','liveExport',false)))+
+   card('<details><summary>Frozen fill policy and audit</summary><p>'+esc(Object.values(p.policy).join(' '))+'</p><p>'+esc(p.risk.rule)+
+     '</p><p>Plan SHA-256 <code style="overflow-wrap:anywhere">'+esc(r.plan_hash)+'</code></p>'+
+     (r.verified?'<p>Saved audit and ledger verified.</p>':'')+'</details>');
+}
+function haltLivePoll(){
+ live.request++;
+ if(live.timer!==null)clearTimeout(live.timer);
+ live.timer=null;
+}
+async function refreshLive(){
+ haltLivePoll();
+ const revision=live.request;
+ const x=await api('research-live-paper-state',{});
+ if(revision!==live.request||page!==14)return;
+ live.active=x.active;live.runs=x.runs;live.available=x.dependency_available;live.provider=x.provider;
+ if(live.active){
+   live.selected=String(live.active);
+   await pollLive(revision);
+ }else syncLive();
+}
+async function pollLive(revision){
+ const run=await api('research-live-paper-status',{id:live.active});
+ if(revision!==live.request||page!==14)return;
+ live.current=run;
+ if(run.state.active)live.timer=setTimeout(()=>pollLive(revision).catch(e=>liveMessage(e.message)),500);
+ else live.active=null;
+ syncLive();
+}
+function liveRequest(){
+ const client=document.querySelector('#lpClient'),pass=document.querySelector('#lpToken'),confirm=document.querySelector('#lpConfirmed');
+ const client_id=client.value.trim(),token=pass.value.trim(),confirmed=confirm.checked;
+ client.value='';pass.value='';confirm.checked=false;
+ const d=live.draft;
+ for(const key of Object.keys(d))d[key]=document.querySelector('#lp'+key).value.trim();
+ const parameters=d.Strategy==='opening-range-v1'?{window:Number(d.Window),session_start:d.OpeningStart}:{lookback:Number(d.Window)};
+ return {client_id,token,confirmed,transport:d.Transport,security_id:d.Id,expiry:d.Expiry,strike:d.Strike,side:d.Side,
+   strategy:{id:d.Strategy,parameters},start:d.Start,end:d.End,cutoff:d.Cutoff,round_trip_fee:d.Fee,slippage_per_fill:d.Slippage,
+   loss_limit:d.Limit,max_age:Number(d.Age),observation_window:Number(d.Observation)};
+}
+async function handleLive(action){
+ if(live.busy)return;
+ live.busy=true;
+ try{
+   if(action==='liveStart'){
+     const result=await api('research-live-paper-start',liveRequest());
+     live.selected=String(result.id);
+     await refreshLive();
+     if(!live.active){live.current=await api('research-live-paper-view',{id:result.id});showLive();}
+     liveMessage('Manual paper run saved. Check feed status for eligibility.');
+   }else if(action==='liveStop'){
+     if(!live.active)throw Error('There is no active paper feed.');
+     haltLivePoll();
+     live.current=await api('research-live-paper-stop',{id:live.active});live.active=null;syncLive();
+     liveMessage('Paper feed stopped. Pending entries canceled.');
+   }else if(action==='liveReconnect'){
+     if(!live.active)throw Error('There is no active paper feed.');
+     live.current=await api('research-live-paper-reconnect',{id:live.active});syncLive();
+     liveMessage('Controlled reconnect requested. New entries require fresh warm-up.');
+   }else if(action==='liveExport'){
+     const id=live.current?.id;
+     if(!id)throw Error('Choose a saved live-data paper run.');
+     const audit=await api('research-live-paper-export',{id});
+     const url=URL.createObjectURL(new Blob([JSON.stringify(audit,null,2)+'\n'],{type:'application/json'}));
+     const link=document.createElement('a');link.href=url;link.download=`workbench-live-paper-${id}.json`;link.click();
+     setTimeout(()=>URL.revokeObjectURL(url),1000);
+     liveMessage('Verified audit exported.');
+   }else{
+     const id=Number(document.querySelector('#lpSaved').value);
+     if(!id)throw Error('Choose a saved live-data paper run.');
+     if(live.active&&id!==live.active)throw Error('Stop the active feed before opening a different audit.');
+     liveMessage('Verifying the saved live-paper audit…');
+     live.current=await api('research-live-paper-view',{id});live.selected=String(id);syncLive();
+     liveMessage('Saved live-paper audit verified.');
+   }
+ }catch(e){liveMessage(e.message);}finally{live.busy=false;}
+}
+function dailyOptions(query){
+ const tokens=query.toUpperCase().trim().split(/\s+/).filter(Boolean);
+ return daily.contracts.map((c,i)=>{
+   const label=c[0]+' · '+c[1]+' · '+c[2]+(c[3]?' · '+c[4]/1e6+' '+c[3]:'')+' · '+c[5]+' days';
+   return tokens.every(t=>label.toUpperCase().includes(t))?'<option value="'+i+'">'+esc(label)+'</option>':'';
+ }).join('');
+}
+document.addEventListener('input',e=>{if(e.target.id==='dailyFilter')document.querySelector('#dailyContract').innerHTML=dailyOptions(e.target.value);
+ if(Object.hasOwn(libraryFilterFields,e.target.id))library.filters[libraryFilterFields[e.target.id]]=e.target.value;
+ if(Object.hasOwn(librarySettingFields,e.target.id)){
+   library[librarySettingFields[e.target.id]]=e.target.value;
+   library.checked=null;
+   if(library.error)refreshLibrary();else showLibrarySessions();
+ }
+ if(e.target.id==='dhanFilter'){dhan.filter=e.target.value;syncDhanOptions();}
+ if(e.target.id==='dhanDate')dhan.date=e.target.value;
+ if(e.target.id==='dhanRangeStart')dhan.rangeStart=e.target.value;
+ if(e.target.id==='dhanRangeEnd')dhan.rangeEnd=e.target.value;
+ if(e.target.id==='dhanRangeDiagnostics')dhan.rangeDiagnostics=e.target.checked;
+ if(e.target.id==='dhanContract')dhan.contractId=e.target.value;
+ if(e.target.id==='dhanSaved')dhan.savedId=e.target.value;
+ if(e.target.id==='researchSource')chooseResearchSession(e.target.value);
+ if(e.target.id==='researchLookback')research.lookback=e.target.value;
+ if(e.target.id==='researchCutoff')research.cutoff=e.target.value;
+ if(e.target.id==='researchFee')research.fee=e.target.value;
+ if(e.target.id==='researchSlippage')research.slippage=e.target.value;
+ if(e.target.id==='researchSaved')research.reportId=e.target.value;
+ if(Object.hasOwn(multiFields,e.target.id))multi[multiFields[e.target.id]]=e.target.value;
+ if(Object.hasOwn(compareFields,e.target.id))compare[compareFields[e.target.id]]=e.target.value;
+ const validationKey=e.target.id.slice(2);
+ if(e.target.id.startsWith('rv')&&Object.hasOwn(validation.draft,validationKey)){
+   validation.draft[validationKey]=e.target.value;
+   if(validationKey==='Strategy')showValidationStrategy();
+ }
+ if(e.target.id==='rvAttested')validation.attested=e.target.checked;
+ if(e.target.id==='rvSaved')validation.selected=e.target.value;
+ const paperKey=e.target.id.slice(2);
+ if(e.target.id.startsWith('pr')&&Object.hasOwn(paper.draft,paperKey)){
+   paper.draft[paperKey]=e.target.value;
+   if(paperKey==='Strategy')showPaperStrategy();
+ }
+ if(e.target.id==='prSaved')paper.selected=e.target.value;
+ const liveKey=e.target.id.slice(2);
+ if(e.target.id.startsWith('lp')&&Object.hasOwn(live.draft,liveKey)){
+   live.draft[liveKey]=e.target.value;
+   if(liveKey==='Strategy')showLiveStrategy();
+ }
+ if(e.target.id.startsWith('use-')){
+   const id=e.target.id.slice(4);
+   if(e.target.checked)compare.selected.add(id);else compare.selected.delete(id);
+ }
+});
+function candles(rows,label='5 minutes · IST · synthetic',minuteTimeline=false){
+ const cv=document.querySelector('#chart'),ctx=cv.getContext('2d');cv.width=cv.clientWidth;cv.height=300;
+ const w=cv.width,h=cv.height;document.querySelector('#chartHelp').textContent=rows.length?rows.length+' candles · '+label:'No candles for this range.';
+ if(!rows.length)return;
+ const lo=Math.min(...rows.map(z=>z[3])),hi=Math.max(...rows.map(z=>z[2]));
+ const year=x=>Math.max(1,hi-lo), y=x=>22+(h-58)*(hi-x)/year();
+ for(let i=0;i<5;i++){const yy=22+(h-58)*i/4;ctx.fillStyle='#adc0d4';ctx.fillText(((hi-(hi-lo)*i/4)/100).toFixed(2),0,yy+4);ctx.strokeStyle='#2a3d50';ctx.beginPath();ctx.moveTo(54,yy);ctx.lineTo(w-8,yy);ctx.stroke();}
+ const first=minuteTimeline?Date.parse(rows[0][0]):0;
+ const offsets=rows.map((r,i)=>minuteTimeline?(Date.parse(r[0])-first)/60000:i);
+ const points=new Map(offsets.map((slot,i)=>[slot,rows[i]]));
+ const dx=(w-65)/(offsets[offsets.length-1]+1);rows.forEach((r,i)=>{const x=55+dx*(offsets[i]+.5);ctx.strokeStyle=ctx.fillStyle=r[4]>=r[1]?'#53e1c4':'#fb8593';ctx.beginPath();ctx.moveTo(x,y(r[2]));ctx.lineTo(x,y(r[3]));ctx.stroke();ctx.fillRect(x-Math.min(6,dx*.3),Math.min(y(r[1]),y(r[4])),Math.min(12,dx*.6),Math.max(1,Math.abs(y(r[1])-y(r[4]))));});
+ cv.onmousemove=e=>{const r=points.get(Math.floor((e.offsetX-55)/dx));if(r)document.querySelector('#hover').textContent=r[0]+' | O '+money(r[1])+' · H '+money(r[2])+' · L '+money(r[3])+' · C '+money(r[4]);else if(minuteTimeline)document.querySelector('#hover').textContent='';};
+}
+document.addEventListener('click',async e=>{
+ let a=e.target.closest('[data-act]')?.dataset.act;if(!a)return;
+ if(a.startsWith('library'))return handleLibrary(a);
+ if(a.startsWith('dhan'))return handleDhan(a);
+ if(a.startsWith('research'))return handleResearch(a);
+ if(a.startsWith('multi'))return handleMulti(a);
+ if(a.startsWith('compare'))return handleCompare(a);
+ if(a.startsWith('validation'))return handleValidation(a);
+ if(a.startsWith('paper'))return handlePaper(a);
+ if(a.startsWith('live'))return handleLive(a);
+ try{
+ if(a.startsWith('nav'))return open(Number(a.slice(3)));
+ if(a==='previous'){const first=new Date(document.getElementById('start').value+'T00:00:00Z');if(!Number.isFinite(first.getTime()))throw Error('Choose a start date.');first.setUTCDate(1);const end=new Date(first-86400000);const start=new Date(end);start.setUTCDate(1);document.getElementById('start').value=start.toISOString().slice(0,10);document.getElementById('end').value=end.toISOString().slice(0,10);return;}
+ if(busy) return;busy=true;
+ if(a==='dailyImport'){
+   const file=document.querySelector('#dailyFile').files[0];if(!file)throw Error('Choose the MCX CSV first.');
+   if(file.size>8000000)throw Error('CSV is too large. Download one trading day at a time.');
+   const result=await api('mcx-import',{csv:await file.text(),file:file.name});
+   daily=await api('daily-state');if(page===7)render();
+   msg.textContent=result.inserted+' rows added · '+result.duplicates_skipped+' duplicates · '+result.conflicts_preserved+' conflicts preserved.';
+ }
+ if(a==='dailyChart'){
+   const c=daily.contracts[document.querySelector('#dailyContract').value];if(!c)throw Error('Import a file first.');
+   const rows=await api('daily-chart',{...cfg(),symbol:c[0],instrument:c[1],expiry:c[2],side:c[3],strike:c[4]});
+   if(page===7){
+    candles(rows.filter(r=>r[5]>0&&r.slice(1,5).every(v=>v!==null)).map(r=>[r[0],...r.slice(1,5).map(x=>x/1e4)]),'1 day · MCX Bhavcopy (₹)');
+    document.querySelector('#dailyRows').innerHTML=table(['Date','Open','High','Low','Close','Volume lots','OI lots'],rows.map(r=>[r[0],...r.slice(1,5).map(x=>x===null?'—':money(x/1e4)),r[5],r[6]]));
+   }
+ }
+ if(a==='load'){const old=cfg();const j=await api('load',old);await update();if(page===1){render();Object.entries(old).forEach(([k,v])=>{let el=document.getElementById(k);if(el)el.value=v;});}msg.textContent=j.status+': '+j.inserted+' added, '+j.duplicates_skipped+' skipped, '+j.unavailable_dates.length+' unavailable dates.';}
+ if(a==='chart'){const rows=await api('chart',cfg());if(page===2)candles(rows);}
+ if(a==='run'){await api('run',cfg());msg.textContent='Backtest queued…';for(let i=0;i<60;i++){await new Promise(r=>setTimeout(r,250));await update();if(state.job?.status==='Failed')throw Error(state.job.error);if(state.job?.status==='Complete'){selected=state.job.result.id;if(page===3)open(4);msg.textContent='Backtest #'+selected+' saved.';return;}}msg.textContent='Still running. Open Saved Runs to check.';}
+ if(a==='ledger'){selected=+document.querySelector('#run').value;render();}
+ if(a==='replay'){const r=await api('replay',{id:+document.querySelector('#run').value});await update();if(page===5)render();msg.textContent='Replay matched run #'+r.run_id+'; 0 broker orders.';}
+ }catch(err){msg.textContent=err.message;}finally{busy=false;}
+});
+render();
+update().then(render).catch(e=>{msg.textContent="Could not load saved data: "+e.message;});
+})();
+</script></html>

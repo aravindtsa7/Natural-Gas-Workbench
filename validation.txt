@@ -1,0 +1,41 @@
+127.0.0.1 - - [11/Dec/2026 16:10:50] "POST /api/mcx-import HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:50] "POST /api/daily-chart HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:50] "POST /api/mcx-import HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:50] "POST /api/daily-chart HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:50] "POST /api/mcx-import HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:50] "POST /api/daily-chart HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:50] "POST /api/daily-chart HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:50] "POST /api/daily-chart HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:50] "POST /api/mcx-import HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:50] "GET /api/daily-state HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:50] "POST /api/mcx-import HTTP/1.1" 400 -
+127.0.0.1 - - [11/Dec/2026 16:10:50] "POST /api/mcx-import HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:50] "POST /api/mcx-import HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:50] "POST /api/daily-chart HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:50] "POST /api/mcx-import HTTP/1.1" 400 -
+127.0.0.1 - - [11/Dec/2026 16:10:50] "POST /api/daily-chart HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:50] "POST /api/run HTTP/1.1" 202 -
+127.0.0.1 - - [11/Dec/2026 16:10:50] "GET /api/state HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:50] "GET /api/state HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:51] "POST /api/mcx-import HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:51] "POST /api/mcx-import HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:52] "POST /api/daily-chart HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:52] "POST /api/daily-chart HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:52] "GET / HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:52] "POST /api/load HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:52] "GET /api/state HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:52] "POST /api/load HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:52] "POST /api/load HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:52] "GET /api/state HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:52] "POST /api/chart HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:52] "POST /api/load HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:52] "POST /api/chart HTTP/1.1" 400 -
+127.0.0.1 - - [11/Dec/2026 16:10:52] "POST /api/run HTTP/1.1" 202 -
+127.0.0.1 - - [11/Dec/2026 16:10:52] "GET /api/state HTTP/1.1" 200 -
+127.0.0.1 - - [11/Dec/2026 16:10:52] "POST /api/replay HTTP/1.1" 200 -
+----------------------------------------------------------------------
+Ran 4 tests in 2.789s
+
+OK
+OFFICIAL: 1076 rows, 858 incomplete OHLC, 1076 duplicate skips; standard and Mini 330 PE isolated.
+EVIDENCE november=756; october=792; duplicate_rows=0; candle_rows=12; trades=21; replay_match=yes; broker_orders=0
