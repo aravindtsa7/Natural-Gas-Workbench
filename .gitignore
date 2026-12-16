@@ -1,0 +1,21 @@
+# Secrets & credentials
+.env
+.env.*
+
+# Local databases & logs
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# Python & virtual environments
+__pycache__/
+*.pyc
+.venv/
+.venv*/
+venv/
+
+# Node / OS / Editor temp files
+node_modules/
+.DS_Store
+Thumbs.db
