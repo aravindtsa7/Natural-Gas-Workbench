@@ -1,12 +1,10 @@
 """Run one read-only quote request, or pass --self-test for offline fixtures."""
 
-import getpass
 import io
 import json
-import re
 import sys
-import warnings
 
+import dhan_auth
 import dhan_rest_quote as rest
 
 
@@ -52,18 +50,15 @@ def main():
             print("Offline quote self-test failed.", file=sys.stderr)
             return 1
         return 0
-    if sys.argv[1:] or not sys.stdin.isatty():
-        print("Run in an interactive terminal or pass --self-test.", file=sys.stderr)
+    if sys.argv[1:] != ["--market-open"]:
+        print("Pass --market-open for one live request or --self-test for offline fixtures.", file=sys.stderr)
         return 1
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", getpass.GetPassWarning)
-            client_id = getpass.getpass("Dhan Client ID (hidden): ")
-            token = getpass.getpass("Dhan Access Token (hidden): ")
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", client_id) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,4096}", token):
-            print("Credential input format was rejected.", file=sys.stderr)
-            return 1
-        reply = rest.fetch_quote(SECURITY_ID, client_id, token)
+        credentials = dhan_auth.DhanAuth.from_env().get()
+        reply = rest.fetch_quote(SECURITY_ID, credentials.client_id, credentials.token)
+    except dhan_auth.AuthError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     except (Exception, KeyboardInterrupt):
         reply = rest.Reply()
     print(json.dumps(metadata(reply)))

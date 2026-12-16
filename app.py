@@ -6,6 +6,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 from concurrent.futures import ThreadPoolExecutor
 import mcx_daily
+import dhan_auth
 import dhan_chart
 import research_backtest
 import multi_session_research
@@ -116,11 +117,12 @@ class Store:
                 "runs":[{"id":i,"settings":json.loads(s),"fingerprint":f,"result":json.loads(r)} for i,s,f,r in
                     c.execute("select id,settings,fingerprint,result from runs order by id desc limit 100")]}
 
-def server(db,port,*,live_feed=None,live_clock=None):
+def server(db,port,*,live_feed=None,live_clock=None,auth=None):
     store=Store(db); lock=threading.Lock(); pool=ThreadPoolExecutor(max_workers=1); active=[]
     dhan_lock=threading.Lock()
     dhan_pacer=dhan_chart.FetchPacer()
-    live_dashboard=live_paper.Dashboard(store,live_feed,live_clock)
+    auth=auth if auth is not None else dhan_auth.DhanAuth.from_env()
+    live_dashboard=live_paper.Dashboard(store,live_feed,live_clock,auth=auth)
     from http.server import BaseHTTPRequestHandler
     class Handler(BaseHTTPRequestHandler):
         def output(self,x,code=200,*,no_store=False):
@@ -132,7 +134,7 @@ def server(db,port,*,live_feed=None,live_clock=None):
             if not getattr(self,"path","").startswith(("/api/dhan-","/api/research-live-paper-")):
                 super().log_request(code,size)
         def stream_dhan_batch(self,batch):
-            contract,dates,token,diagnostics=batch
+            contract,dates,diagnostics=batch
             self.close_connection=True
             self.send_response(200)
             self.send_header("Content-Type","application/x-ndjson; charset=utf-8")
@@ -140,7 +142,7 @@ def server(db,port,*,live_feed=None,live_clock=None):
             self.send_header("Connection","close")
             self.end_headers()
             try:
-                for event in dhan_chart.stream_batch(store,contract,dates,token,dhan_pacer,diagnostics=diagnostics):
+                for event in dhan_chart.stream_batch(store,contract,dates,auth,dhan_pacer,diagnostics=diagnostics):
                     self.wfile.write((json.dumps(event,allow_nan=False)+"\n").encode("utf-8"))
                     self.wfile.flush()
             except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError):
@@ -180,6 +182,8 @@ def server(db,port,*,live_feed=None,live_clock=None):
                     return respond(multi_session_research.dispatch(store,self.path,x))
                 if research:
                     return respond(research_backtest.dispatch(store,self.path,x))
+                if self.path=="/api/dhan-status" and not x:
+                    return respond(auth.status())
                 if self.path=="/api/dhan-contracts" and not x:
                     return respond(dhan_chart.catalog())
                 if self.path=="/api/dhan-saved" and not x:
@@ -190,7 +194,7 @@ def server(db,port,*,live_feed=None,live_clock=None):
                     return respond(dhan_chart.view_saved(store,x["id"]))
                 if self.path=="/api/dhan-load":
                     with dhan_lock:
-                        result=dhan_chart.load(store,x,dhan_pacer)
+                        result=dhan_chart.load(store,x,dhan_pacer,auth)
                     return respond(result)
                 if self.path=="/api/dhan-range":
                     batch=dhan_chart.prepare_batch(x)

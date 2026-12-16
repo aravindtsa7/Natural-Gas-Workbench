@@ -2,9 +2,11 @@ import datetime as dt
 import io
 import json
 import queue
+import shutil
 import socket
 import sqlite3
 import struct
+import subprocess
 import tempfile
 import threading
 import time
@@ -13,26 +15,29 @@ from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from email.message import Message
 from http import HTTPStatus
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 from app import Store, server
+import dhan_auth
 import dhan_chart
 import dhan_live_feed as wire
 import live_paper as live
 from mcx_option_session import IST
+from test_dhan_auth import jwt
 
 
 CONTRACT = dhan_chart.Contract("586795", "2026-12-23", "375", "CE")
 FAKE_CLIENT = "fixture-client-sentinel"
 FAKE_TOKEN = "fixture-token-sentinel.XYZ"
+ROTATED_TOKEN = "fixture-rotated-token-sentinel"
 DAY = "2026-12-14"
 REQUEST = {**CONTRACT._asdict(), "strategy": {"id": "close-breakout-v1", "parameters": {"lookback": 2}},
            "start": "09:00", "end": "09:08", "cutoff": "09:06", "round_trip_fee": "0.10", "slippage_per_fill": "0.05",
-           "loss_limit": "20", "max_age": 90, "observation_window": 5, "confirmed": True,
-           "client_id": FAKE_CLIENT, "token": FAKE_TOKEN}
+           "loss_limit": "20", "max_age": 90, "observation_window": 5, "confirmed": True}
 HTTP = build_opener(ProxyHandler({}))
 
 
@@ -55,6 +60,9 @@ class FakeClock:
 
     def now(self):
         return self.current
+
+    def monotonic(self):
+        return time.monotonic()
 
     def wait(self, stopped, seconds):
         self.waits.append(seconds)
@@ -145,8 +153,8 @@ def call(base, action, data=None, status=200, origin=None):
         return json.loads(raw)
 
 
-def wait_for(condition):
-    until = time.monotonic() + 5
+def wait_for(condition, timeout=5):
+    until = time.monotonic() + timeout
     while time.monotonic() < until:
         state = condition()
         if state:
@@ -167,13 +175,20 @@ class LivePaperTests(unittest.TestCase):
         self.path = Path(temp.name) / "live.sqlite"
         self.clock = FakeClock()
         self.market = FakeMarket(self.clock)
-        self.http = server(self.path, 0, live_feed=self.market.feed, live_clock=self.clock)
+        self.auth = dhan_auth.DhanAuth(FAKE_CLIENT, FAKE_TOKEN, directory=self.path.parent / "private")
+        self.http = server(self.path, 0, live_feed=self.market.feed, live_clock=self.clock, auth=self.auth)
         self.thread = threading.Thread(target=self.http.serve_forever, daemon=True)
         self.thread.start()
         self.addCleanup(self.thread.join, 3)
         self.addCleanup(self.http.server_close)
         self.addCleanup(self.http.shutdown)
         self.base = f"http://127.0.0.1:{self.http.server_port}"
+
+    @unittest.skipUnless(shutil.which("node"), "Node is needed for the browser-like UI regression")
+    def test_live_paper_ui_uses_backend_auth_without_credential_fields(self):
+        smoke = Path(__file__).with_name("test_ui_smoke.cjs")
+        result = subprocess.run(["node", str(smoke), self.base, "--live-auth"], capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def start(self, **changes):
         subscriptions = len(self.market.requests)
@@ -283,6 +298,7 @@ class LivePaperTests(unittest.TestCase):
     def test_wrong_contract_expiry_origin_and_provider_entitlement_fail_closed(self):
         call(self.base, "start", REQUEST, 403, origin="http://wrong.invalid")
         call(self.base, "start", {**REQUEST, "confirmed": False}, 400)
+        call(self.base, "start", {**REQUEST, "client_id": FAKE_CLIENT, "token": FAKE_TOKEN}, 400)
         call(self.base, "start", {**REQUEST, "expiry": "2026-12-13"}, 400)
         unavailable = {"id": call(self.base, "start", {**REQUEST, "strike": "999"})["id"]}
         wait_for(lambda: self.status(unavailable)["feed"] == "Unavailable")
@@ -307,7 +323,7 @@ class LivePaperTests(unittest.TestCase):
         self.market.tick("09:04:02", 106)
         run = call(self.base, "view", key)
         self.assertEqual(sum(e["kind"] == "entry" for e in run["events"]), 1)
-        restarted = live.Dashboard(Store(self.path), self.market.feed, self.clock)
+        restarted = live.Dashboard(Store(self.path), self.market.feed, self.clock, auth=self.auth)
         reopened = restarted.view(key["id"])
         self.assertEqual(reopened["state"]["feed"], "Interrupted")
         self.assertFalse(reopened["state"]["active"])
@@ -371,7 +387,7 @@ class LivePaperTests(unittest.TestCase):
         saved = call(self.base, "view", key)
         self.assertIsNone(saved["state"]["position"])
         self.assertNotIn("entry", [event["kind"] for event in saved["events"]])
-        self.assertIsNone(live.Dashboard(Store(self.path), self.market.feed, self.clock).view(key["id"])["state"]["pending"])
+        self.assertIsNone(live.Dashboard(Store(self.path), self.market.feed, self.clock, auth=self.auth).view(key["id"])["state"]["pending"])
 
     def test_controlled_reconnect_and_complete_credential_free_audit(self):
         key = self.start()
@@ -411,11 +427,15 @@ class RestQuotePollTests(unittest.TestCase):
         self.clock = QuoteClock()
         self.responses = queue.Queue()
         self.requests = []
+        self.quote_tokens = []
         build = self.enterContext(patch.object(wire.rest_quote, "build_opener"))
         build.return_value.open.side_effect = self.quote_http
         # REST uses the pinned option, even when the optional WebSocket backend is unavailable.
         feed = wire.Feed(available=lambda: False, lookup=lambda _: self.fail("Unexpected instrument master lookup"))
-        self.http = server(self.path, 0, live_feed=feed, live_clock=self.clock)
+        self.auth_directory = self.path.parent / "private"
+        self.auth = dhan_auth.DhanAuth(FAKE_CLIENT, FAKE_TOKEN, "0123", "JBSWY3DPEHPK3PXP", directory=self.auth_directory)
+        self.enterContext(patch.object(self.auth, "_issue", side_effect=dhan_auth.AuthError("Mock provider unavailable.")))
+        self.http = server(self.path, 0, live_feed=feed, live_clock=self.clock, auth=self.auth)
         thread = threading.Thread(target=self.http.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(thread.join, 3)
@@ -428,7 +448,9 @@ class RestQuotePollTests(unittest.TestCase):
         self.assertEqual(request.get_method(), "POST")
         self.assertEqual(json.loads(request.data), {"MCX_COMM": [586795]})
         self.assertEqual(request.get_header("Client-id"), FAKE_CLIENT)
-        self.assertEqual(request.get_header("Access-token"), FAKE_TOKEN)
+        token = request.get_header("Access-token")
+        self.assertIn(token, (FAKE_TOKEN, ROTATED_TOKEN))
+        self.quote_tokens.append(token)
         self.assertEqual(timeout, 3)
         self.requests.append((self.clock.monotonic(), request.get_method(), urlsplit(request.full_url).path))
         status, body, received, retry_after = self.responses.get_nowait()
@@ -455,7 +477,7 @@ class RestQuotePollTests(unittest.TestCase):
         return {"id": response["id"]}
 
     def terminal(self, key):
-        wait_for(lambda: not call(self.base, "status", key)["state"]["active"])
+        wait_for(lambda: not call(self.base, "status", key)["state"]["active"], timeout=10)
         return call(self.base, "export", key)
 
     def assert_quote_routes(self, count):
@@ -489,6 +511,7 @@ class RestQuotePollTests(unittest.TestCase):
     def test_authentication_and_entitlement_failures_stop_on_the_first_request(self):
         for status, code, category in ((401, "DH-901", "http_authentication"), (403, "DH-902", "http_access_denied")):
             with self.subTest(status=status):
+                (self.auth_directory / "dhan-token.json").unlink(missing_ok=True)
                 self.requests.clear()
                 self.responses.put((status, {"status": "failure", "errorCode": code, "errorMessage": FAKE_TOKEN}, "09:00:01", None))
                 audit = self.terminal(self.start_quote())
@@ -509,6 +532,18 @@ class RestQuotePollTests(unittest.TestCase):
         self.assertIn("bounded retry", audit["events"][-1]["reason"])
         self.assert_quote_routes(6)
         self.assertEqual([b[0] - a[0] for a, b in zip(self.requests, self.requests[1:])], [3.375, 2.375, 4.375, 8.375, 16.375])
+
+    def test_auth_retry_uses_rotated_token_with_strict_spacing_and_stops_on_second_rejection(self):
+        for _ in range(2):
+            self.responses.put((401, {"status": "failure", "errorCode": "DH-901", "errorMessage": FAKE_TOKEN}, "09:00:01", None))
+        with patch.object(self.auth, "_issue", return_value=(ROTATED_TOKEN, 253402300000)) as issue:
+            audit = self.terminal(self.start_quote())
+        issue.assert_called_once_with(FAKE_TOKEN)
+        self.assert_quote_routes(2)
+        self.assertEqual(self.quote_tokens, [FAKE_TOKEN, ROTATED_TOKEN])
+        self.assertEqual(audit["state"]["feed"], "Unavailable")
+        self.assertNotIn(ROTATED_TOKEN, json.dumps(audit))
+        self.assertNotIn(ROTATED_TOKEN.encode(), self.path.read_bytes())
 
     def test_stale_and_missing_trade_timestamps_cannot_refresh_freshness(self):
         self.deliver("09:00:01", 105)
@@ -585,12 +620,12 @@ class DhanLivePacketTests(unittest.TestCase):
 @unittest.skipUnless(wire.websocket_client(), "Supported websockets dependency is needed for loopback tests")
 class DhanLiveServerTests(unittest.TestCase):
     @contextmanager
-    def loopback(self, handler, *, process_request=None, process_response=None, close_before_send=False):
+    def loopback(self, handler, *, process_request=None, process_response=None, close_before_send=False, can_generate=False):
         from websockets.sync.server import serve
 
         connect = wire.websocket_client()
         dial = socket.create_connection
-        subscriptions, connections = [], []
+        subscriptions, connections, credentials = [], [], []
 
         def session(ws):
             if not close_before_send:
@@ -617,6 +652,7 @@ class DhanLiveServerTests(unittest.TestCase):
                 # Exercise the installed client and real frames on loopback without provider TLS or auth.
                 self.assertTrue(uri.startswith(f"wss://{wire.HOST}/?"))
                 self.assertIsNone(kwargs["proxy"])
+                credentials.append(parse_qs(urlsplit(uri).query)["token"][0])
                 del kwargs["ssl"]
                 with connect("ws" + uri[3:], **kwargs) as ws:
                     if close_before_send:
@@ -626,8 +662,10 @@ class DhanLiveServerTests(unittest.TestCase):
             self.clock = FakeClock()
             self.clock.current = instant("09:00:01")
             self.path = Path(temp) / "live.sqlite"
-            self.subscriptions, self.connections = subscriptions, connections
-            self.dashboard = live.Dashboard(Store(self.path), wire.Feed(lookup=lambda _: [CONTRACT]), self.clock)
+            self.subscriptions, self.connections, self.socket_tokens = subscriptions, connections, credentials
+            self.auth = dhan_auth.DhanAuth(FAKE_CLIENT, FAKE_TOKEN, "0123" if can_generate else "",
+                                          "JBSWY3DPEHPK3PXP" if can_generate else "", directory=self.path.parent / "private")
+            self.dashboard = live.Dashboard(Store(self.path), wire.Feed(lookup=lambda _: [CONTRACT]), self.clock, auth=self.auth)
             try:
                 with patch.object(wire.socket, "create_connection", new=local_dial), \
                      patch.object(wire, "websocket_client", return_value=local_connect):
@@ -700,6 +738,54 @@ class DhanLiveServerTests(unittest.TestCase):
                 self.assertEqual(self.clock.waits, [])
                 self.assertEqual(audit["state"]["feed"], "Unavailable")
                 self.assertIsNone(audit["state"]["last_trade"])
+
+    def test_provider_auth_disconnect_refreshes_and_resubscribes_with_new_token(self):
+        def send(ws):
+            if len(self.subscriptions) == 1:
+                ws.send(disconnect_packet(807))
+                ws.close(1008, FAKE_TOKEN)
+            else:
+                ws.send(packet("09:00:01", 105.25))
+                ws.wait_closed(timeout=3)
+
+        with self.loopback(send, can_generate=True):
+            with patch.object(self.auth, "_issue", return_value=(ROTATED_TOKEN, 253402300000)) as issue:
+                key = self.dashboard.start(REQUEST)["id"]
+                wait_for(lambda: self.dashboard.view(key, verify=False)["state"]["transport"]["first_ticker"])
+                self.dashboard.stop(key)
+            issue.assert_called_once_with(FAKE_TOKEN)
+            audit = self.dashboard.view(key, export=True)
+            self.assertEqual(self.socket_tokens, [FAKE_TOKEN, ROTATED_TOKEN])
+            self.assertEqual(len(self.subscriptions), 2)
+            self.assertEqual(self.failures(audit)[0]["dhan_reason_code"], 807)
+            self.assertIsNone(audit["state"]["position"])
+            self.assertNotIn(ROTATED_TOKEN, json.dumps(audit))
+            self.assertNotIn(ROTATED_TOKEN.encode(), self.path.read_bytes())
+
+    def test_active_websocket_renews_before_expiry_and_resets_continuity(self):
+        clock = SimpleNamespace(epoch=int(time.time()))
+        auth_time = SimpleNamespace(time=lambda: clock.epoch, monotonic=time.monotonic, sleep=time.sleep)
+        seed = jwt(clock.epoch + 300)
+
+        def send(ws):
+            ws.send(packet("09:00:01", 105.25))
+            ws.wait_closed(timeout=3)
+
+        with self.loopback(send):
+            manager = dhan_auth.DhanAuth(FAKE_CLIENT, seed, directory=self.path.parent / "private")
+            self.dashboard.auth = manager
+            with patch.object(dhan_auth, "time", auth_time), \
+                 patch.object(manager, "_issue", return_value=(ROTATED_TOKEN, clock.epoch + 3600)) as issue:
+                key = self.dashboard.start(REQUEST)["id"]
+                wait_for(lambda: self.dashboard.view(key, verify=False)["state"]["transport"]["first_ticker"])
+                clock.epoch += 250
+                wait_for(lambda: len(self.subscriptions) == 2)
+                self.dashboard.stop(key)
+            issue.assert_called_once_with(seed)
+            audit = self.dashboard.view(key, export=True)
+            self.assertEqual(self.socket_tokens, [seed, ROTATED_TOKEN])
+            self.assertTrue(any("access token rotated" in event["reason"] for event in audit["events"]))
+            self.assertIsNone(audit["state"]["position"])
 
     def test_transient_network_drop_reconnects_then_accepts_a_normal_ticker(self):
         def send(ws):

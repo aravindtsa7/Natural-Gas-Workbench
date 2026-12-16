@@ -15,6 +15,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from app import Store, server
+import dhan_auth
 import dhan_chart
 import mcx_option_session as dhan
 import research_backtest as research
@@ -23,6 +24,7 @@ import test_research_backtest as research_fixtures
 
 ID = "601234"
 TOKEN = "mock-dhan-test-token"
+CLIENT = "chart-fixture-client"
 DATE = "2026-12-14"
 CONTRACT = {"security_id": ID, "expiry": "2027-01-21", "strike": "380", "side": "PE"}
 MASTER_HEADER = "EXCH_ID,SEGMENT,SECURITY_ID,INSTRUMENT,UNDERLYING_SYMBOL,SYMBOL_NAME,SM_EXPIRY_DATE,STRIKE_PRICE,OPTION_TYPE\n"
@@ -43,6 +45,8 @@ class DhanHTTPTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.path = Path(tmp.name) / "app.sqlite"
+        self.auth_directory = self.path.parent / "private"
+        self.auth = dhan_auth.DhanAuth(CLIENT, TOKEN, directory=self.auth_directory)
         self.serve()
         self.today = self.enterContext(patch.object(dhan_chart, "today_ist", return_value=dt.date(2026, 12, 15)))
         self.opener = self.enterContext(patch.object(dhan, "build_opener"))
@@ -54,7 +58,7 @@ class DhanHTTPTests(unittest.TestCase):
         self.fetched_dates = []
 
     def serve(self):
-        http = server(self.path, 0)
+        http = server(self.path, 0, auth=self.auth)
         thread = threading.Thread(target=http.serve_forever, daemon=True)
         thread.start()
         self.addCleanup(http.server_close)
@@ -106,13 +110,14 @@ class DhanHTTPTests(unittest.TestCase):
             self.assertEqual(response.headers["Cache-Control"], "no-store")
             raw = response.read()
         self.assertNotIn(TOKEN.encode(), raw)
+        self.assertNotIn(CLIENT.encode(), raw)
         return json.loads(raw)
 
     def load(self, status=200, **fields):
-        return self.call("load", {**CONTRACT, "session": DATE, "token": TOKEN, **fields}, status=status)
+        return self.call("load", {**CONTRACT, "session": DATE, **fields}, status=status)
 
     def batch(self, **fields):
-        data = json.dumps({**CONTRACT, "token": TOKEN, **fields}).encode()
+        data = json.dumps({**CONTRACT, **fields}).encode()
         request = Request(self.base + "/api/dhan-range", data=data,
                           headers={"Content-Type": "application/json", "Origin": self.base})
         with urlopen(request, timeout=10) as response:
@@ -175,6 +180,34 @@ class DhanHTTPTests(unittest.TestCase):
             with self.subTest(invalid=invalid[:20]):
                 self.call("load", invalid, status=400)
         self.upstream.assert_not_called()
+
+    def test_server_authentication_rotates_and_retries_historical_once(self):
+        replacement = "chart-fixture-rotated-token"
+        self.auth = dhan_auth.DhanAuth(CLIENT, TOKEN, "0123", "JBSWY3DPEHPK3PXP", directory=self.auth_directory)
+        self.serve()
+        self.assertEqual(self.call("status"), {"state": "configured", "client_id": "********"})
+        tokens = []
+
+        def historical(request, timeout):
+            if request.full_url == dhan.MASTER_URL:
+                return self.mock_response(request, timeout)
+            tokens.append(request.get_header("Access-token"))
+            if len(tokens) == 1:
+                raise HTTPError(request.full_url, 401, TOKEN, {}, io.BytesIO(TOKEN.encode()))
+            response = io.BytesIO(wire())
+            response.status = 200
+            return response
+
+        self.upstream.side_effect = historical
+        self.load(status=400, token="browser-must-not-supply-a-token")
+        self.upstream.assert_not_called()
+        with patch.object(self.auth, "_issue", return_value=(replacement, 253402300000)) as issue:
+            self.assertEqual(self.load()["candle_count"], 2)
+        issue.assert_called_once_with(TOKEN)
+        self.assertEqual(tokens, [TOKEN, replacement])
+        self.assertEqual(self.call("status"), {"state": "connected", "client_id": "********"})
+        for secret in (TOKEN, CLIENT, replacement):
+            self.assertNotIn(secret.encode(), self.path.read_bytes())
 
     def test_rejects_wrong_date_product_expiry_and_ambiguous_master(self):
         for fields in ({"session": "2026-12-15"}, {"session": "2026-02-30"},
@@ -286,7 +319,7 @@ class DhanHTTPTests(unittest.TestCase):
         self.today.return_value = dt.date(2027, 2, 1)
         self.assertEqual(self.call("chart", {"id": report["session_id"]})["candle_count"], 6)
         self.assertEqual(len(self.call("coverage")["sessions"]), 5)
-        self.call("range", {**CONTRACT, "dates": [DATE], "token": TOKEN}, status=400)
+        self.call("range", {**CONTRACT, "dates": [DATE]}, status=400)
 
     def test_dec10_next_session_cases_stay_rejected_with_safe_date_diagnostics(self):
         store, report = self.seed_dec11_report()
@@ -333,7 +366,7 @@ class DhanHTTPTests(unittest.TestCase):
                        {"dates": ["2026-12-16"]}, {"dates": [DATE, DATE]},
                        {"dates": [DATE], "diagnostics": "true"}):
             with self.subTest(fields=fields):
-                self.call("range", {**CONTRACT, "token": TOKEN, **fields}, status=400)
+                self.call("range", {**CONTRACT, **fields}, status=400)
         self.upstream.assert_not_called()
 
     def test_batch_stops_on_auth_access_and_rate_errors_without_losing_cached_days(self):
@@ -343,6 +376,7 @@ class DhanHTTPTests(unittest.TestCase):
                  (b"", 429, {"Retry-After": "20"})]
         for body, status, headers in plans:
             with self.subTest(status=status):
+                (self.auth_directory / "dhan-token.json").unlink(missing_ok=True)
                 self.by_date = {"2026-12-10": (body, status, headers)}
                 before = len(self.fetched_dates)
                 results = self.batch(start="2026-12-10", end="2026-12-12")
@@ -367,7 +401,7 @@ class DhanHTTPTests(unittest.TestCase):
             return self.mock_response(request, timeout)
 
         self.upstream.side_effect = pause_last
-        data = json.dumps({**CONTRACT, "token": TOKEN, "start": "2026-12-10", "end": "2026-12-11"}).encode()
+        data = json.dumps({**CONTRACT, "start": "2026-12-10", "end": "2026-12-11"}).encode()
         request = Request(self.base + "/api/dhan-range", data=data,
                           headers={"Content-Type": "application/json", "Origin": self.base})
         with urlopen(request, timeout=5) as response:

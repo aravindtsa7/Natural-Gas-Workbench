@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from urllib.parse import urlencode
 
+import dhan_auth
 import dhan_chart
 import dhan_rest_quote as rest_quote
 from mcx_option_session import EXPIRY, IST, SECURITY_ID, SIDE, STRIKE
@@ -60,6 +61,10 @@ class FeedError(Exception):
         self.error_code = error_code
         self.retry_after = retry_after
 
+    @property
+    def auth_rejected(self):
+        return dhan_auth.is_auth_rejection(self.http_status, self.error_code or self.dhan_reason_code)
+
     def diagnostics(self):
         # Only local categories and validated protocol codes enter the audit.
         if self.stage == "quote_poll":
@@ -90,7 +95,7 @@ class QuotePoll:
             self.ready_at = monotonic() + QUOTE_INTERVAL
         status, code = response.http_status, response.error_code
         if response.quote is None:
-            if status == 401 or code in ("DH-901", "807", "808", "809", "810"):
+            if dhan_auth.is_auth_rejection(status, code):
                 category, reason, retry = "http_authentication", "Dhan rejected quote authentication.", False
             elif status == 403 or code in ("DH-902", "806"):
                 category, reason, retry = "http_access_denied", "Dhan denied quote access.", False

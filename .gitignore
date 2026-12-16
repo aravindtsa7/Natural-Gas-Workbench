@@ -1,11 +1,53 @@
 # Secrets & credentials
-.env
-.env.*
+.env*
+*.env
+*.env.*
+*.env-*
+*.env~
+!/.env.example
+.secrets/
+secrets/
+.credentials/
+credentials/
+*credentials*.conf
+*.credentials
+*.pem
+*.key
+*.p12
+*.pfx
+.dhan-auth/
+dhan-auth/
+dhan-token*
+refresh.lock
+.dhan-token-*.tmp
+*.bak
+*.backup
 
 # Local databases & logs
 *.db
+*.db3
+*.s3db
 *.sqlite
+*.sqlite2
 *.sqlite3
+*.db-*
+*.db3-*
+*.s3db-*
+*.sqlite-*
+*.sqlite2-*
+*.sqlite3-*
+*.db.*
+*.db3.*
+*.s3db.*
+*.sqlite.*
+*.sqlite2.*
+*.sqlite3.*
+*.db~
+*.db3~
+*.s3db~
+*.sqlite~
+*.sqlite2~
+*.sqlite3~
 *.log
 
 # Python & virtual environments

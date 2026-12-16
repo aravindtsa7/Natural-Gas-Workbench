@@ -15,6 +15,7 @@ from typing import NamedTuple
 from urllib.request import Request
 
 import mcx_option_session as dhan
+import dhan_auth
 
 
 SOURCE = "Dhan"
@@ -275,10 +276,7 @@ def cached_chart(store, contract, session):
             return chart_response(record, read_rows(db, record), cached=True)
 
 
-def verify_lookup(contract, token, today):
-    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,4096}", token):
-        raise ChartError("Enter your Dhan access token to fetch an unsaved session.",
-                         outcome="request_failed", stop_batch=True)
+def verify_lookup(contract, today):
     if contract not in active_contracts(today):
         raise ChartError("The current Dhan master does not uniquely match this active NATGASMINI option.")
 
@@ -299,18 +297,18 @@ def response_date_summary(payload):
             "date_counts": dict(sorted(Counter(ts.date().isoformat() for ts in decoded).items()))}
 
 
-def fetch_session(store, contract, session, token, pacer, *, trace=None):
+def fetch_session(store, contract, session, auth, pacer, *, trace=None):
     session_key = session.isoformat()
     expiry = iso_date(contract.expiry)
     if expiry < today_ist():
         raise ChartError("This option has expired. Previously saved charts can still be opened.", stop_batch=True)
-    pacer.before_fetch()
     # A date-only upper bound can include the next session. Same-day IST times
     # kept the live Dec 10 MCX response on the requested date.
     if trace is not None:
         trace.update(dhan.intraday_date_bounds(session, same_ist_day=True))
     try:
-        payload = dhan.fetch_intraday(contract.security_id, token, session=session, same_ist_day=True)
+        payload = dhan.authenticated_intraday(auth, contract.security_id, before_fetch=pacer.before_fetch,
+                                             session=session, same_ist_day=True)
         if trace is not None:
             trace.update(response_date_summary(payload))
         if isinstance(payload, dict):
@@ -319,9 +317,8 @@ def fetch_session(store, contract, session, token, pacer, *, trace=None):
             if any(k in payload for k in ("errorCode", "errorMessage", "error")) or (
                     "status" in payload and payload["status"] not in ("success", "SUCCESS")):
                 code = payload.get("errorCode")
-                if code in ("DH-901", "DH-902", "DH-903", "DH-904"):
-                    messages = {"DH-901": "Dhan rejected authentication (DH-901).",
-                                "DH-902": "Dhan rejected data access (DH-902).",
+                if code in ("DH-902", "DH-903", "DH-904"):
+                    messages = {"DH-902": "Dhan rejected data access (DH-902).",
                                 "DH-903": "Dhan rejected segment access (DH-903).",
                                 "DH-904": "Dhan reported a rate limit (DH-904). Wait before retrying."}
                     raise ChartError(messages[code], 502, outcome="request_failed", stop_batch=True)
@@ -329,6 +326,8 @@ def fetch_session(store, contract, session, token, pacer, *, trace=None):
                                  outcome="request_failed")
         candles = dhan.normalize_intraday(payload, session=session, security_id=contract.security_id,
                     expiry=expiry, strike=Decimal(contract.strike), side=contract.side, bounds=None)
+    except dhan_auth.AuthError as exc:
+        raise ChartError(str(exc), 502, outcome="request_failed", stop_batch=True) from None
     except dhan.DhanRequestError as exc:
         if exc.status == 429:
             pacer.defer(exc.retry_after)
@@ -364,8 +363,8 @@ def fetch_session(store, contract, session, token, pacer, *, trace=None):
     return response
 
 
-def load(store, request, pacer):
-    if set(request) not in (CONTRACT_FIELDS | {"session"}, CONTRACT_FIELDS | {"session", "token"}):
+def load(store, request, pacer, auth):
+    if set(request) != CONTRACT_FIELDS | {"session"}:
         raise ChartError("Choose an exact NATGASMINI option and one IST date.")
     contract = contract_from_fields(request)
     session = iso_date(request["session"])
@@ -374,14 +373,13 @@ def load(store, request, pacer):
     cached = cached_chart(store, contract, session)
     if cached is not None:
         return cached
-    token = request.get("token", "")
     pacer.check_cooldown()
-    verify_lookup(contract, token, today)
-    return fetch_session(store, contract, session, token, pacer)
+    verify_lookup(contract, today)
+    return fetch_session(store, contract, session, auth, pacer)
 
 
 def prepare_batch(request):
-    fields = set(request) - {"token", "diagnostics"}
+    fields = set(request) - {"diagnostics"}
     if fields not in (CONTRACT_FIELDS | {"start", "end"}, CONTRACT_FIELDS | {"dates"}):
         raise ChartError("Choose one exact active option and a date range, or retry unresolved dates.")
     contract = contract_from_fields(request)
@@ -402,10 +400,10 @@ def prepare_batch(request):
             raise ChartError("Choose a range of one to five calendar dates, inclusive.")
         dates = [start + dt.timedelta(days=i) for i in range(count)]
     validate_dates(contract, dates, today_ist())
-    return contract, dates, request.get("token", ""), diagnostics
+    return contract, dates, diagnostics
 
 
-def stream_batch(store, contract, dates, token, pacer, *, diagnostics=False):
+def stream_batch(store, contract, dates, auth, pacer, *, diagnostics=False):
     yield {"event": "start", "contract": contract.details(), "dates": [day.isoformat() for day in dates]}
     verified, stopped = False, None
     for day in dates:
@@ -422,14 +420,14 @@ def stream_batch(store, contract, dates, token, pacer, *, diagnostics=False):
                 if not verified:
                     pacer.check_cooldown()
                     try:
-                        verify_lookup(contract, token, today_ist())
+                        verify_lookup(contract, today_ist())
                     except ChartError as exc:
                         stopped = str(exc)
                         raise ChartError(stopped, exc.status, outcome=exc.outcome, stop_batch=True) from None
                     verified = True
                 trace = {} if diagnostics else None
                 try:
-                    chart = fetch_session(store, contract, day, token, pacer, trace=trace)
+                    chart = fetch_session(store, contract, day, auth, pacer, trace=trace)
                 finally:
                     if trace:
                         result["diagnostics"] = trace

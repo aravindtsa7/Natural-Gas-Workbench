@@ -9,7 +9,9 @@ from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 from urllib.error import HTTPError
-from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
+from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
+
+from dhan_auth import NoRedirect
 
 
 URL = "https://api.dhan.co/v2/marketfeed/quote"
@@ -17,11 +19,6 @@ SEGMENT = "MCX_COMM"
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 ERROR_CODES = {f"DH-{code}" for code in range(901, 911)} | {str(code) for code in (800, *range(804, 815))}
 MAX_BODY = 64 * 1024
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
 
 
 @dataclass(frozen=True)

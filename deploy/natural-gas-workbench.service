@@ -1,0 +1,27 @@
+[Unit]
+Description=Natural Gas Workbench paper research
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=ngworkbench
+Group=ngworkbench
+WorkingDirectory=/opt/natural-gas-workbench
+LoadCredential=dhan.env:/etc/natural-gas-workbench/dhan.env
+Environment=DHAN_ENV_FILE=%d/dhan.env
+Environment=DHAN_AUTH_CACHE_DIR=/var/lib/natural-gas-workbench/dhan-auth
+ExecStartPre=/opt/natural-gas-workbench/.venv/bin/python -I -c "import os, sys; sys.exit(0 if sys.version_info[:3] == (3, 14, 4) and os.access(os.environ.get('DHAN_ENV_FILE', ''), os.R_OK) else 'Expected Python 3.14.4 and a readable systemd credential file.')"
+ExecStart=/opt/natural-gas-workbench/.venv/bin/python /opt/natural-gas-workbench/app.py --port 8502 --db /var/lib/natural-gas-workbench/workbench.sqlite
+StateDirectory=natural-gas-workbench
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

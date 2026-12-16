@@ -3,20 +3,19 @@
 import argparse
 import csv
 import datetime as dt
-import getpass
 import io
 import json
 import re
 import sys
-import warnings
 from decimal import Decimal, Inexact, InvalidOperation, localcontext
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException, IncompleteRead
 from pathlib import Path
 from typing import NamedTuple
 from urllib.error import HTTPError
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import ProxyHandler, Request, build_opener
 
+import dhan_auth
 from mcx_daily import count, dmy, fixed
 
 
@@ -50,10 +49,11 @@ class SessionError(ValueError):
 
 
 class DhanRequestError(SessionError):
-    def __init__(self, message, *, status=None, retry_after=None):
+    def __init__(self, message, *, status=None, retry_after=None, auth_code=None):
         super().__init__(message)
         self.status = status
         self.retry_after = retry_after
+        self.auth_code = auth_code
 
 
 def retry_delay(headers):
@@ -83,15 +83,11 @@ class DailyBar(NamedTuple):
     volume_lots: int
 
 
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 def read_dhan(request, limit, label, *, diagnostics=False, require_200=False):
     length = None
     try:
-        with build_opener(NoRedirect()).open(request, timeout=30) as response:
+        handlers = (dhan_auth.NoRedirect(), ProxyHandler({})) if require_200 else (dhan_auth.NoRedirect(),)
+        with build_opener(*handlers).open(request, timeout=30) as response:
             if diagnostics:
                 print(f"Diagnostic HTTP status: {response.status}", file=sys.stderr)
             if require_200 and response.status != 200:
@@ -108,8 +104,15 @@ def read_dhan(request, limit, label, *, diagnostics=False, require_200=False):
     except HTTPError as exc:
         code = exc.code
         delay = retry_delay(exc.headers)
-        exc.close()
-        raise DhanRequestError(f"{label} returned HTTP {code}.", status=code, retry_after=delay) from None
+        auth_code = None
+        with exc:
+            if require_200 and code in (400, 403):
+                try:
+                    auth_code = dhan_auth.provider_auth_code(json.loads(exc.read(dhan_auth.MAX_BODY)))
+                except (OSError, HTTPException, ValueError, RecursionError):
+                    pass
+        raise DhanRequestError(f"{label} returned HTTP {code}.", status=code, retry_after=delay,
+                               auth_code=auth_code) from None
     except IncompleteRead:
         raise SessionError(f"{label} returned an incomplete response body.") from None
     except (OSError, HTTPException):
@@ -176,20 +179,6 @@ def read_bhavcopy(stream):
     return match
 
 
-def prompt_token():
-    if not sys.stdin.isatty():
-        raise SessionError("Run the exporter in an interactive terminal for hidden token entry.")
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", getpass.GetPassWarning)
-        try:
-            token = getpass.getpass("DhanHQ data access token: ").strip()
-        except (getpass.GetPassWarning, EOFError):
-            raise SessionError("Hidden token entry is unavailable in this terminal.") from None
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+", token):
-        raise SessionError("Enter a valid DhanHQ access token in the hidden prompt.")
-    return token
-
-
 def unique_json_fields(pairs):
     fields = dict(pairs)
     if len(fields) != len(pairs):
@@ -249,6 +238,27 @@ def fetch_intraday(security_id, token, *, session=SESSION, diagnostics=False, sa
     if diagnostics:
         report_diagnostics(payload, token)
     return payload
+
+
+def authenticated_intraday(auth, security_id, *, before_fetch=lambda: None, **options):
+    credentials = auth.get()
+    for attempt in range(2):
+        before_fetch()
+        try:
+            payload = fetch_intraday(security_id, credentials.token, **options)
+        except DhanRequestError as exc:
+            if not dhan_auth.is_auth_rejection(exc.status, exc.auth_code):
+                raise
+        else:
+            if dhan_auth.provider_auth_code(payload) is None:
+                if isinstance(payload, dict) and "timestamp" in payload:
+                    auth.verified(credentials)
+                return payload
+        if attempt == 0:
+            credentials = auth.get(rejected=credentials)
+        else:
+            auth.reject(credentials)
+    raise dhan_auth.AuthError("Dhan rejected historical data authentication after one retry.")
 
 
 def check_ohlc(prices, label):
@@ -430,14 +440,14 @@ def main(argv=None):
         with io.TextIOWrapper(io.BytesIO(master), encoding="utf-8-sig", newline="") as stream:
             security_id = resolve_security_id(stream)
         print(f"{SEGMENT} {SYMBOL} {INSTRUMENT} {EXPIRY} {STRIKE} {SIDE} | security ID {security_id}", flush=True)
-        payload = fetch_intraday(security_id, prompt_token(), diagnostics=args.diagnostics)
+        payload = authenticated_intraday(dhan_auth.DhanAuth.from_env(), security_id, diagnostics=args.diagnostics)
         candles = normalize_intraday(payload)
         if candles:
             write_csv(args.output, candles)
             print(f"CSV written to {args.output.resolve()}")
         report(candles, bhavcopy)
         return 2
-    except SessionError as exc:
+    except (SessionError, dhan_auth.AuthError) as exc:
         print(f"UNVERIFIED | {exc}", file=sys.stderr)
     except (csv.Error, UnicodeError, InvalidOperation, ValueError):
         print("UNVERIFIED | Invalid data in the instrument master or Bhavcopy CSV.", file=sys.stderr)

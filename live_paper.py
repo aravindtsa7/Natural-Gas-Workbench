@@ -3,7 +3,6 @@
 import datetime as dt
 import json
 import math
-import re
 import sqlite3
 import threading
 import time
@@ -13,6 +12,7 @@ from contextlib import closing
 from copy import deepcopy
 from decimal import Decimal
 
+import dhan_auth
 import dhan_chart
 import dhan_live_feed as wire
 import paper_replay as paper
@@ -32,7 +32,7 @@ QUOTE_POLICY = {**POLICY, "version": "Observed REST last-trade price v1",
                 "limits": "One-second minimum polling samples the latest trade and can miss intervening trades. "
                           "Top-of-book spread is audit evidence. Simulated fills use the timestamped last trade."}
 FIELDS = dhan_chart.CONTRACT_FIELDS | {"strategy", "start", "end", "cutoff", "round_trip_fee", "slippage_per_fill",
-                                      "loss_limit", "max_age", "observation_window", "confirmed", "client_id", "token"}
+                                      "loss_limit", "max_age", "observation_window", "confirmed"}
 BACKOFF = (1, 2, 4, 8, 16)
 
 
@@ -87,9 +87,6 @@ def settings(request, now):
     age, window = request["max_age"], request["observation_window"]
     if Decimal(limit) <= 0 or type(age) is not int or not 1 <= age <= 120 or type(window) is not int or not 1 <= window <= 20:
         raise daily.BacktestError("Enter a positive loss limit, maximum trade age (1–120 seconds) and observation window (1–20 seconds).")
-    client_id, token = request["client_id"], request["token"]
-    if not isinstance(client_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", client_id) or not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,4096}", token):
-        raise daily.BacktestError("Enter the Dhan client ID and access token in the masked fields.")
     plan = {"contract": contract.details(), "session": now.date().isoformat(), "mode": MODE,
             "source": "Dhan v2 MCX ticker", "strategy": strategy, "settings": execution, "policy": POLICY,
             "risk": {"loss_limit": limit, "rule": paper.RISK_RULE}, "start": start, "end": end,
@@ -337,8 +334,9 @@ def append(db, key, plan_hash, state, events):
 
 
 class Dashboard:
-    def __init__(self, store, feed=None, clock=None):
+    def __init__(self, store, feed=None, clock=None, *, auth=None):
         self.store = store
+        self.auth = auth if auth is not None else dhan_auth.DhanAuth.from_env()
         self.feed = feed if feed is not None else wire.Feed()
         self.quote_feed = wire.QuotePoll()
         self.transport_mode = "injected-test" if feed is not None else "provider"
@@ -366,6 +364,8 @@ class Dashboard:
         now = self.clock.now()
         contract, plan = settings(request, now)
         plan["transport_mode"] = self.transport_mode
+        if not self.auth.configured:
+            raise daily.BacktestError("Configure Dhan authentication on the backend.", 503)
         if plan.get("transport") != wire.REST_QUOTE and not self.feed.available():
             raise daily.BacktestError("Dhan live feed unavailable. Install the supported websockets dependency.", 503)
         with self.lock:
@@ -385,7 +385,7 @@ class Dashboard:
             self.checkpoint = state
             self.stopped = threading.Event()
             self.reconnect = threading.Event()
-            self.worker = threading.Thread(target=self.run, args=(contract, request["client_id"], request["token"]), daemon=True)
+            self.worker = threading.Thread(target=self.run, args=(contract,), daemon=True)
             self.worker.start()
             return {"id": key}
 
@@ -444,11 +444,12 @@ class Dashboard:
 
         self.transition(record)
 
-    def run_quote(self, contract, client_id, token):
+    def run_quote(self, contract):
         self.transition(lambda e, now: e.check(now) + [e.event("contract_pinned",
                         "REST quote pinned to the previously verified exact MCX option.", segment=wire.SEGMENT,
                         security_id=contract.security_id, interval_seconds=wire.QUOTE_INTERVAL)])
         failures, retry_at = 0, 0.0
+        rejected, auth_retried = None, False
         while not self.stopped.is_set():
             self.transition(lambda e, now: e.check(now))
             if self.stopped.is_set():
@@ -457,11 +458,21 @@ class Dashboard:
             if remaining > 0:
                 self.clock.wait(self.stopped, min(remaining, .25))
                 continue
+            credentials = self.auth.get(rejected=rejected)
+            rejected = None
+            if self.stopped.is_set():
+                return
             try:
-                tick, spread = self.quote_feed.poll(contract, client_id, token, self.clock.monotonic)
+                tick, spread = self.quote_feed.poll(contract, credentials.client_id, credentials.token, self.clock.monotonic)
             except wire.FeedError as failure:
                 delay = None
-                if failure.retry and failures < len(BACKOFF):
+                if failure.auth_rejected:
+                    if not auth_retried:
+                        rejected, auth_retried = credentials, True
+                        self.record_failure(failure, failures, wire.QUOTE_INTERVAL)
+                        continue
+                    self.auth.reject(credentials)
+                elif failure.retry and failures < len(BACKOFF):
                     provider_delay = failure.retry_after or 0
                     if provider_delay <= BACKOFF[-1]:
                         delay = max(BACKOFF[failures], provider_delay)
@@ -473,27 +484,40 @@ class Dashboard:
                 failures += 1
                 retry_at = self.clock.monotonic() + delay
             else:
+                self.auth.verified(credentials)
                 received = self.clock.now()
                 self.transition(lambda e, now: e.quote(tick, spread, received))
                 failures = 0
+                auth_retried = False
 
-    def run(self, contract, client_id, token):
+    def run(self, contract):
         try:
             if self.engine.plan.get("transport") == wire.REST_QUOTE:
-                return self.run_quote(contract, client_id, token)
+                return self.run_quote(contract)
             self.feed.resolve(contract, dt.date.fromisoformat(self.engine.plan["session"]))
             self.transition(lambda e, now: e.check(now) + [e.event("contract_resolved", "Exact active option matched the official instrument master.")])
-            for attempt in range(len(BACKOFF) + 1):
+            attempt = 0
+            rejected, auth_retried = None, False
+            while not self.stopped.is_set():
                 self.transition(lambda e, now: e.check(now))
                 if self.stopped.is_set():
                     return
+                credentials = self.auth.get(rejected=rejected)
+                rejected = None
+                if self.stopped.is_set():
+                    return
                 try:
-                    with self.feed.connect(contract, client_id, token) as stream:
+                    with self.feed.connect(contract, credentials.client_id, credentials.token) as stream:
                         self.transition(lambda e, now: e.connected(now))
+                        next_refresh_check = self.clock.monotonic()
                         while not self.stopped.is_set():
                             if self.reconnect.is_set():
                                 self.reconnect.clear()
                                 raise wire.FeedError("Controlled disconnect completed.", retry=True)
+                            if self.clock.monotonic() >= next_refresh_check and self.auth.refresh_due(credentials):
+                                next_refresh_check = self.clock.monotonic() + 1
+                                if self.auth.get() != credentials:
+                                    break
                             try:
                                 raw = stream.recv(timeout=.25)
                             except TimeoutError:
@@ -506,18 +530,31 @@ class Dashboard:
                                     raise failure
                                 continue
                             tick = wire.decode(raw, contract)
+                            if tick is not None:
+                                self.auth.verified(credentials)
+                                auth_retried = False
                             kind = {2: "ticker", 6: "previous_close", 7: "market_status"}[raw[0]]
                             self.transition(lambda e, now: [] if self.reconnect.is_set() else
                                             e.packet(kind, tick, received) +
                                             (e.observe(tick, received) if tick is not None else e.check(received)) +
                                             e.sample_pong(getattr(stream, "latency", None), received))
                 except wire.FeedError as failure:
+                    if failure.auth_rejected:
+                        if not auth_retried:
+                            rejected, auth_retried = credentials, True
+                            self.record_failure(failure, attempt, 0)
+                            continue
+                        self.auth.reject(credentials)
                     delay = BACKOFF[attempt] if failure.retry and attempt < len(BACKOFF) else None
                     self.record_failure(failure, attempt, delay)
                     if delay is None or self.clock.wait(self.stopped, delay):
                         return
+                    attempt += 1
                 else:
-                    return
+                    self.transition(lambda e, now: self.change(e, now, "Reconnecting",
+                                    "Dhan access token rotated. Waiting for fresh observations."))
+        except dhan_auth.AuthError as exc:
+            self.transition(lambda e, now: self.change(e, now, "Unavailable", str(exc), terminal=True))
         except wire.FeedError as exc:
             self.transition(lambda e, now: self.change(e, now, "Unavailable", str(exc), terminal=True))
         except Exception:

@@ -1,4 +1,3 @@
-import getpass
 """Standalone read-only DhanHQ v2 WebSocket isolation diagnostic probe."""
 
 import argparse
@@ -8,16 +7,16 @@ import inspect
 import io
 import json
 import logging
-import re
 import socket
 import ssl
 import struct
 import sys
 import threading
 import time
-import warnings
 from dataclasses import dataclass, field
 from urllib.parse import urlencode, urlsplit
+
+import dhan_auth
 
 
 HOST = "api-feed.dhan.co"
@@ -476,24 +475,13 @@ def run_self_test():
     return 0
 
 
-def read_masked_credentials():
-    if not sys.stdin.isatty():
-        raise RuntimeError("interactive_terminal_required")
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", getpass.GetPassWarning)
-        client_id = getpass.getpass("Dhan client ID (hidden): ")
-        token = getpass.getpass("Dhan access token (hidden): ")
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", client_id) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,4096}", token):
-        raise ValueError("invalid_credential_format")
-    return client_id, token
-
-
 def parse_args(argv):
     parser = argparse.ArgumentParser(description="Read-only Dhan v2 WebSocket isolation diagnostic.")
     parser.add_argument("--tests", default="A,B,C", help="Comma-separated subset of A,B,C (default: A,B,C)")
     parser.add_argument("--timeout", type=float, default=15.0, help="Seconds to wait per test (default: 15.0)")
     parser.add_argument("--nse-security-id", default="1333", help="NSE_EQ SecurityId for Test B (default: 1333)")
     parser.add_argument("--self-test", action="store_true", help="Run offline loopback verification")
+    parser.add_argument("--market-open", action="store_true", help="Run the live market-data diagnostic")
     return parser.parse_args(argv)
 
 
@@ -502,6 +490,9 @@ def main(argv=None):
     args = parse_args(argv if argv is not None else sys.argv[1:])
     if args.self_test:
         return run_self_test()
+    if not args.market_open:
+        print(json.dumps({"error": "confirm_open_market"}))
+        return 2
 
     tests_to_run = [t.strip().upper() for t in args.tests.split(",") if t.strip()]
     if not tests_to_run or any(t not in {"A", "B", "C"} for t in tests_to_run):
@@ -509,17 +500,17 @@ def main(argv=None):
         return 2
 
     try:
-        client_id, token = read_masked_credentials()
-    except (getpass.GetPassWarning, EOFError, RuntimeError, ValueError) as exc:
-        print(json.dumps({"versions": env_versions(), "error": type(exc).__name__}))
+        credentials = dhan_auth.DhanAuth.from_env().get()
+    except dhan_auth.AuthError:
+        print(json.dumps({"versions": env_versions(), "error": "authentication_unavailable"}))
         return 1
     except KeyboardInterrupt:
         print(json.dumps({"versions": env_versions(), "error": "cancelled"}))
         return 1
 
-    uri = build_dhan_uri(client_id, token)
+    uri = build_dhan_uri(credentials.client_id, credentials.token)
     # Clear credential locals as soon as URI is constructed.
-    del client_id, token
+    del credentials
     results = run_tests(tests_to_run, uri, timeout_s=args.timeout, nse_security_id=args.nse_security_id)
     del uri
 

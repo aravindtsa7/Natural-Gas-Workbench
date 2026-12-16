@@ -171,6 +171,17 @@ async function dhanApi(path,body){
  if(!response.ok)throw Error(result.error);
  return result;
 }
+async function refreshDhanAuth(){
+ const target=document.querySelector('#dhanAuthStatus');
+ if(!target)return;
+ const labels={not_configured:'Configure authentication on the backend',configured:'Configured · awaiting market data',
+   connected:'Market-data authentication verified',expired:'Token expired · update backend configuration',
+   unavailable:'Authentication unavailable'};
+ try{
+   const status=await dhanApi('status',{});
+   target.textContent='Dhan · '+(labels[status.state]??labels.unavailable)+(status.client_id?' · Client ********':'');
+ }catch{target.textContent='Dhan · Status unavailable';}
+}
 function syncDhanOptions(){
  if(page!==8)return;
  const options=dhan.contracts.filter(c=>dhanActive(c)&&dhan.filter.toUpperCase().trim().split(/\s+/).every(t=>dhanLabel(c).includes(t)));
@@ -193,10 +204,10 @@ async function refreshDhanSaved(){
 }
 function renderDhan(){
  screen.innerHTML=top('Dhan 1-Minute','Chart an exact MCX Natural Gas Mini option for completed IST dates.')+
+   '<p id="dhanAuthStatus" role="status">Dhan · Checking authentication</p>'+
    card('<div class="row">'+btn('Refresh Active Options','dhanContracts',false)+
      '<label>Filter options<input id="dhanFilter" placeholder="Expiry, strike, CE/PE or ID" value="'+esc(dhan.filter)+'"></label>'+
      '<label>Active NATGASMINI option<select id="dhanContract"></select></label>'+field('Trading date (IST)','dhanDate',esc(dhan.date))+
-     '<label>Dhan access token<input type="password" id="dhanToken" autocomplete="off" spellcheck="false" maxlength="4096"></label>'+
      btn('Load from Dhan','dhanLoad')+'</div>')+
    card('<div class="row">'+field('Range start (IST)','dhanRangeStart',esc(dhan.rangeStart))+
      field('Range end (IST)','dhanRangeEnd',esc(dhan.rangeEnd))+
@@ -209,6 +220,7 @@ function renderDhan(){
      '<canvas id="chart" aria-label="Dhan one-minute candlesticks"></canvas><small id="hover"></small><div id="dhanSummary"></div>');
  syncDhanOptions();
  showDhanRange();
+ refreshDhanAuth();
  if(dhan.chart)showDhanChart();
 }
 function showDhanCoverage(){
@@ -313,7 +325,6 @@ async function handleDhan(action){
      return;
    }
    if(action==='dhanRange'||action==='dhanRetry'){
-     const password=document.querySelector('#dhanToken'),token=password.value.trim();password.value='';
      const retry=action==='dhanRetry';
      const contract=retry?dhan.range?.contract:dhan.contracts.find(c=>c.security_id===document.querySelector('#dhanContract').value);
      if(!dhanActive(contract))throw Error('Choose one exact active option.');
@@ -324,7 +335,7 @@ async function handleDhan(action){
      const dates=retry?Array.from(dhan.range.results).filter(([,result])=>!dhanResolved(result)).map(([date])=>date):[];
      if(retry&&!dates.length)throw Error('This range has no unresolved dates.');
      dhanMessage(retry?'Retrying unresolved dates for the same contract…':'Checking and loading completed IST dates…');
-     try{await fetchDhanRange({security_id,expiry,strike,side,...(retry?{dates}:{start,end}),...(token?{token}:{}),
+     try{await fetchDhanRange({security_id,expiry,strike,side,...(retry?{dates}:{start,end}),
        ...(dhan.rangeDiagnostics?{diagnostics:true}:{})},retry);}
      finally{await refreshDhanSaved().catch(()=>{});}
      dhanMessage('Date range processed. See the result for each date.');
@@ -332,15 +343,13 @@ async function handleDhan(action){
    }
    let chart;
    if(action==='dhanLoad'){
-     const password=document.querySelector('#dhanToken');
-     const token=password.value.trim();password.value='';
      dhan.contractId=document.querySelector('#dhanContract').value;
      dhan.date=document.querySelector('#dhanDate').value;
      const contract=dhan.contracts.find(c=>c.security_id===dhan.contractId);
      if(!dhanActive(contract)||!dhan.date)throw Error('Choose an exact active option and an IST date.');
      const {security_id,expiry,strike,side}=contract;
      dhanMessage('Checking saved data and loading Dhan candles if needed…');
-     chart=await dhanApi('load',{security_id,expiry,strike,side,session:dhan.date,...(token?{token}:{})});
+     chart=await dhanApi('load',{security_id,expiry,strike,side,session:dhan.date});
      if(!dhan.sessions.some(s=>s.id===chart.id)){
        const {id,contract,session,candle_count,coverage}=chart;
        dhan.sessions.unshift({id,contract,session,candle_count,coverage});
@@ -357,7 +366,10 @@ async function handleDhan(action){
    dhan.chart=chart;showDhanChart();
    if(page===8&&action.startsWith('dhanCoverageView'))document.querySelector('#dhanTitle').scrollIntoView?.({block:'nearest'});
    dhanMessage(chart.cached?'Opened the saved Dhan snapshot.':'Saved the candles returned by Dhan.');
- }catch(e){dhanMessage(e.message);}finally{dhan.busy=false;}
+ }catch(e){dhanMessage(e.message);}finally{
+   dhan.busy=false;
+   if(page===8&&['dhanLoad','dhanRange','dhanRetry'].includes(action))refreshDhanAuth();
+ }
 }
 function researchMessage(text){if(page===9)msg.textContent=text;}
 async function refreshResearch(){
@@ -980,6 +992,7 @@ function showLiveStrategy(){
 function renderLive(){
  const decimal='inputmode="decimal"',time='type="time"',integer='type="number" min="1" step="1"';
  screen.innerHTML=top('Live-Data Paper','PAPER ONLY / UNVALIDATED STRATEGY · Research Validation remains INSUFFICIENT DATA.')+
+   '<p id="dhanAuthStatus" role="status">Dhan · Checking authentication</p>'+
    card('<h2>Manual start</h2><div class="row">'+liveField('Security ID','Id','inputmode="numeric"')+
      field('Expiry','lpExpiry',esc(live.draft.Expiry))+liveField('Strike','Strike',decimal)+
      '<label>Side<select id="lpSide">'+dhanOption('CE','CE')+dhanOption('PE','PE')+'</select></label>'+
@@ -991,8 +1004,6 @@ function renderLive(){
      liveField('Slippage per fill','Slippage',decimal)+liveField('Session loss limit','Limit',decimal)+
      liveField('Max trade age (seconds)','Age',integer+' max="120"')+liveField('Observation window (seconds)','Observation',integer+' max="20"')+'</div>'+ 
      '<p>Fill prices use fresh observed trades with an explicit time and basis.</p>'+
-     '<div class="row"><label>Dhan client ID<input id="lpClient" type="password" autocomplete="off" spellcheck="false" maxlength="64"></label>'+
-     '<label>Dhan access token<input id="lpToken" type="password" autocomplete="off" spellcheck="false" maxlength="4096"></label></div>'+
      '<label><span><input id="lpConfirmed" type="checkbox"> Start an unvalidated, paper-only simulation using the current market feed.</span></label>'+
      '<div id="lpActions"></div>')+
    card('<div class="row"><label>Saved live-data paper run<select id="lpSaved"></select></label>'+btn('Open Saved Audit','liveOpen',false)+'</div>')+
@@ -1002,7 +1013,7 @@ function renderLive(){
  const transport=document.querySelector('#lpTransport');
  transport.value=live.draft.Transport;
  transport.addEventListener('change',()=>{live.draft.Transport=transport.value;syncLive();});
- showLiveStrategy();syncLive();
+ showLiveStrategy();syncLive();refreshDhanAuth();
 }
 function syncLive(){
  if(page!==14)return;
@@ -1070,19 +1081,19 @@ async function refreshLive(){
 async function pollLive(revision){
  const run=await api('research-live-paper-status',{id:live.active});
  if(revision!==live.request||page!==14)return;
+ if(live.current?.state.connected!==run.state.connected||!run.state.active)refreshDhanAuth();
  live.current=run;
  if(run.state.active)live.timer=setTimeout(()=>pollLive(revision).catch(e=>liveMessage(e.message)),500);
  else live.active=null;
  syncLive();
 }
 function liveRequest(){
- const client=document.querySelector('#lpClient'),pass=document.querySelector('#lpToken'),confirm=document.querySelector('#lpConfirmed');
- const client_id=client.value.trim(),token=pass.value.trim(),confirmed=confirm.checked;
- client.value='';pass.value='';confirm.checked=false;
+ const confirm=document.querySelector('#lpConfirmed'),confirmed=confirm.checked;
+ confirm.checked=false;
  const d=live.draft;
  for(const key of Object.keys(d))d[key]=document.querySelector('#lp'+key).value.trim();
  const parameters=d.Strategy==='opening-range-v1'?{window:Number(d.Window),session_start:d.OpeningStart}:{lookback:Number(d.Window)};
- return {client_id,token,confirmed,transport:d.Transport,security_id:d.Id,expiry:d.Expiry,strike:d.Strike,side:d.Side,
+ return {confirmed,transport:d.Transport,security_id:d.Id,expiry:d.Expiry,strike:d.Strike,side:d.Side,
    strategy:{id:d.Strategy,parameters},start:d.Start,end:d.End,cutoff:d.Cutoff,round_trip_fee:d.Fee,slippage_per_fill:d.Slippage,
    loss_limit:d.Limit,max_age:Number(d.Age),observation_window:Number(d.Observation)};
 }

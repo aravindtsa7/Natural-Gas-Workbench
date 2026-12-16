@@ -14,6 +14,7 @@ async function main() {
   const handlers = {};
   const requests = [];
   const dhanRequests = [];
+  const statusRequests = [];
   const researchRequests = [];
   const paints = [];
   const ctx = {
@@ -22,7 +23,7 @@ async function main() {
   };
   function find(id) {
     if (!nodes.has(id)) nodes.set(id, {innerHTML:'', textContent:'', clientWidth:800, parentElement:{},
-      getContext: () => ctx});
+      getContext: () => ctx, addEventListener() {}});
     return nodes.get(id);
   }
   const g = vm.createContext({
@@ -30,7 +31,8 @@ async function main() {
       addEventListener: (type, listener) => handlers[type] = listener},
     fetch: (path, options) => {
       if (path.startsWith('/api/dhan-') && options?.method === 'POST') {
-        dhanRequests.push({path, body: JSON.parse(options.body)});
+        const calls=path==='/api/dhan-status'?statusRequests:dhanRequests;
+        calls.push({path, body: JSON.parse(options.body)});
         options = {...options, headers: {...options.headers, Origin: new URL(base).origin}};
       }
       if (path.startsWith('/api/research-') && options?.method === 'POST') {
@@ -52,6 +54,26 @@ async function main() {
   await settle();
   const click = act => handlers.click({target:{closest:() => ({dataset:{act}})}});
   const fill = obj => Object.entries(obj).forEach(([k,v]) => find('#'+k).value=v);
+  if (process.argv.includes('--live-auth')) {
+    await click('nav14');
+    await Promise.all(requests);
+    await settle();
+    assert.match(find('#screen').innerHTML,/PAPER ONLY \/ UNVALIDATED STRATEGY/);
+    assert.doesNotMatch(find('#screen').innerHTML,/type="password"/);
+    assert.match(find('#dhanAuthStatus').textContent,/Configured.*Client \*{8}/);
+    fill({lpId:'586795',lpExpiry:'2026-12-23',lpStrike:'375',lpSide:'CE',lpTransport:'websocket',
+      lpStrategy:'close-breakout-v1',lpWindow:'2',lpOpeningStart:'',lpStart:'09:00',lpEnd:'09:08',lpCutoff:'09:06',lpFee:'0.10',
+      lpSlippage:'0.05',lpLimit:'20',lpAge:'90',lpObservation:'5'});
+    find('#lpConfirmed').checked=true;
+    await click('liveStart');
+    const start=researchRequests.find(({path})=>path==='/api/research-live-paper-start');
+    assert.equal(start.body.confirmed,true);
+    assert.ok(!Object.hasOwn(start.body,'token')&&!Object.hasOwn(start.body,'client_id'));
+    assert.match(find('#lpDetail').innerHTML,/PAPER ONLY \/ UNVALIDATED STRATEGY/);
+    await click('liveStop');
+    assert.match(find('#message').textContent,/Paper feed stopped/);
+    return;
+  }
   if (process.argv.includes('--library')) {
     const {filters,settings,sessions,reportHash} = JSON.parse(process.argv[process.argv.indexOf('--library')+1]);
     await click('nav1');
@@ -134,15 +156,16 @@ async function main() {
     await Promise.all(requests);
     await settle();
     assert.match(find('#screen').innerHTML, /Dhan 1-Minute/);
-    assert.match(find('#screen').innerHTML, /type="password" id="dhanToken" autocomplete="off"/);
+    assert.doesNotMatch(find('#screen').innerHTML, /type="password"/);
+    assert.match(find('#dhanAuthStatus').textContent,/Configured.*Client \*{8}/);
+    assert.deepEqual(statusRequests,[{path:'/api/dhan-status',body:{}}]);
     assert.deepEqual(dhanRequests, [{path:'/api/dhan-coverage',body:{}}]);
     await click('dhanContracts');
     assert.match(find('#dhanContract').innerHTML, /2027-01-21.*380 PE.*601234/);
-    fill({dhanContract:'601234',dhanDate:'2026-12-15',dhanToken:'mock-dhan-test-token'});
+    fill({dhanContract:'601234',dhanDate:'2026-12-15'});
     await click('dhanLoad');
     assert.match(find('#message').textContent,/completed IST date/);
-    assert.equal(find('#dhanToken').value,'');
-    fill({dhanDate:'2026-12-14',dhanToken:'mock-dhan-test-token'});
+    fill({dhanDate:'2026-12-14'});
     const before = paints.length;
     await click('dhanLoad');
     assert.match(find('#message').textContent,/Saved the candles returned by Dhan/);
@@ -151,7 +174,9 @@ async function main() {
     assert.match(find('#dhanSummary').innerHTML,/1 absent minute start/);
     assert.match(find('#dhanSummary').innerHTML,/Volume unit unverified/);
     assert.match(find('#dhanSummary').innerHTML,/10\.0000000000000000000000000001/);
-    assert.equal(find('#dhanToken').value,'');
+    await Promise.all(requests);
+    await settle();
+    assert.match(find('#dhanAuthStatus').textContent,/Market-data authentication verified.*Client \*{8}/);
     assert.equal(paints.length-before,2);
     assert.ok(paints[before+1][0]-paints[before][0]>400);
     await click('dhanLoad');
@@ -167,7 +192,7 @@ async function main() {
     await click('dhanView');
     assert.match(find('#message').textContent,/Opened the saved Dhan snapshot/);
     assert.deepEqual(dhanRequests.at(-1),{path:'/api/dhan-chart',body:{id:1}});
-    console.log('Dhan UI smoke passed: exact contract selection, error and token clearing, timed candle gap, cached load and offline view.');
+    console.log('Dhan UI smoke passed: masked backend status, exact contract selection, timed candle gap, cached load and offline view.');
   }
   if (process.argv.includes('--range')) {
     await click('nav8');
@@ -177,10 +202,9 @@ async function main() {
     assert.match(find('#dhanCoverage').innerHTML,/2026-12-11.*09:00.*09:05.*Open Chart/);
     assert.equal(find('#dhanRangeEnd').max,'2026-12-14');
     await click('dhanContracts');
-    fill({dhanContract:'601234',dhanRangeStart:'2026-12-10',dhanRangeEnd:'2026-12-14',dhanToken:'mock-dhan-test-token'});
+    fill({dhanContract:'601234',dhanRangeStart:'2026-12-10',dhanRangeEnd:'2026-12-14'});
     find('#dhanRangeDiagnostics').checked=true;
     await click('dhanRange');
-    assert.equal(find('#dhanToken').value,'');
     assert.match(find('#dhanRangeProgress').innerHTML,/5 of 5 dates processed/);
     assert.match(find('#dhanRangeProgress').innerHTML,/2026-12-10<\/td><td>Saved/);
     assert.match(find('#dhanRangeProgress').innerHTML,/2026-12-11<\/td><td>Already saved/);
@@ -200,14 +224,13 @@ async function main() {
     assert.doesNotMatch(outcomes,/holiday|mock-dhan-test-token/i);
     assert.match(outcomes,/Open Dhan Loader to Retry/);
     await click('nav8');
-    fill({dhanToken:'mock-dhan-test-token'});
     await click('dhanRetry');
     const calls=dhanRequests.filter(r=>r.path==='/api/dhan-range');
     assert.equal(calls.length,2);
     assert.deepEqual(calls[1].body.dates,['2026-12-12','2026-12-13','2026-12-14']);
     assert.equal(calls[1].body.security_id,'601234');
     assert.equal(calls[1].body.diagnostics,true);
-    assert.equal(find('#dhanToken').value,'');
+    assert.ok(calls.every(({body})=>!Object.hasOwn(body,'token')));
     assert.match(find('#dhanCoverage').innerHTML,/2026-12-12.*22:58.*23:00.*1 minute starts/);
     assert.match(find('#dhanRangeProgress').innerHTML,/2026-12-12<\/td><td>Saved/);
     assert.match(find('#dhanRangeProgress').innerHTML,/Returned IST dates 2026-12-12 \(2\).*First 2026-12-12T22:58:00\+05:30/);

@@ -4,7 +4,7 @@ A local Windows workbench for saved MCX data and paper-only research. Research V
 
 ## Windows quick start
 
-1. Install Python 3 and double-click **Open-Natural-Gas.bat**. Keep its console open and open `http://127.0.0.1:8502` in Chrome if needed. The launcher uses `research-demo.sqlite` in the Workbench folder.
+1. Install Python 3.12 or later, then run `py -3 -m venv .venv` and `.\.venv\Scripts\python.exe -m pip install -r requirements.txt` in PowerShell. Double-click **Open-Natural-Gas.bat**. Keep its console open and open `http://127.0.0.1:8502` in Chrome if needed. The launcher uses `research-demo.sqlite` in the Workbench folder.
 2. In **Data Library**, filter the expiry, strike, side and security ID. **Open Chart** uses the exact saved session offline, including after expiry. The first and last candle and internal gaps describe observed coverage. Raw volume remains unit unverified. Use **Check Eligibility** with your cutoff and research settings before a backtest.
 3. In **Multi-session Research**, choose a contract, dates, cutoff and costs to run the baseline. In **Strategy Lab & Compare**, choose versioned strategies on one common eligible set of dates. Reopen a saved report from its dropdown to verify its hashes and ledger.
 4. In **Research Validation**, preview development only, declare previously seen dates, and freeze the plan with a later, disjoint holdout and explicit minimums and thresholds. Evaluate the frozen holdout, then use **Reopen Report** to verify the verdict. Dec 10–11 are already-seen engineering dates.
@@ -14,7 +14,9 @@ The demo remains under **Demo Strategy Lab** and **Paper Bot**. **MCX Daily CSV*
 
 ## Live-Data Paper
 
-This mode requires `websockets>=17.3,<18` and a Dhan Data API entitlement. **PAPER ONLY / UNVALIDATED STRATEGY** remains visible throughout the run. Enter the exact active option, explicit IST session bounds and cutoff, strategy, costs, risk and observation settings. Enter the client ID and token yourself in the masked fields, confirm, and select **Start Live Paper**. The browser clears both fields. The server keeps them in memory for the Dhan TLS handshake and any bounded reconnects during that run.
+Live Data and unsaved Dhan charts use backend credentials and require a Dhan Data API entitlement. Copy `.env.example` to `.env` and configure the backend before using those features. The Dhan views show a masked authentication status, and Live-Data Paper also shows the active feed state. Saved charts and offline research work without Dhan credentials. See [Dhan configuration and Ubuntu AWS deployment](DEPLOYMENT.md).
+
+**PAPER ONLY / UNVALIDATED STRATEGY** remains visible throughout the run. Enter the exact active option, explicit IST session bounds and cutoff, strategy, costs, risk and observation settings. Confirm and select **Start Live Paper**.
 
 Fills use timestamped observed trades under **Observed ticker price v1**. The first minute after startup or a continuity reset is discarded. The replay and live-data paper loss gates check projected round-trip costs before an attempted entry and realized net after exit. The gate can block entries and supplies no guaranteed loss cap.
 
@@ -24,4 +26,4 @@ The [paper-only acceptance report](PAPER_ACCEPTANCE.md) contains the isolated Wi
 
 ## Regression tests
 
-Run `py -3 -m unittest discover -v`. Browser-like tests use Node when available. The optional Dec 10 exchange CSV test uses `MCX_PUBLIC_CSV` if set to the local fixture path.
+Run `.\.venv\Scripts\python.exe -m unittest discover -v` on Windows or `.venv/bin/python -m unittest discover -v` on Ubuntu. Install Node for the browser-like tests and `dhanhq==2.3.0` for the optional SDK control tests. The optional Dec 10 exchange CSV test uses `MCX_PUBLIC_CSV` if set to the local fixture path. Dhan authentication tests use synthetic credentials and mocked transports.

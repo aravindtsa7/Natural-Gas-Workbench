@@ -179,16 +179,15 @@ class ControlProbeTests(unittest.TestCase):
         for rows in (exact + other_id, exact + other_side, other_id, other_side):
             self.assertFalse(control.master_matches(io.StringIO(columns + rows)))
 
-    def test_master_refusal_or_unavailable_hidden_input_never_opens_socket(self):
+    def test_master_refusal_or_unavailable_backend_auth_never_opens_socket(self):
         with patch.object(control.sys, "argv", ["probe", "--market-open"]), \
-             patch.object(control.sys.stdin, "isatty", return_value=True), \
              patch.object(control, "probe") as probe, \
              patch.object(control, "current_master_matches", return_value=False) as master, \
-             patch.object(control.getpass, "getpass") as prompt:
+             patch.object(control.dhan_auth.DhanAuth, "from_env") as auth:
             with patch.object(control, "EXPIRY", control.dt.date.max):
                 self.assertEqual(control.run(control.result_template()), "contract_not_confirmed")
-                prompt.assert_not_called()
+                auth.assert_not_called()
                 master.return_value = True
-                prompt.side_effect = control.getpass.GetPassWarning(TOKEN)
-                self.assertEqual(control.run(control.result_template()), "hidden_input_unavailable")
+                auth.return_value.get.side_effect = control.dhan_auth.AuthError("Authentication unavailable.")
+                self.assertEqual(control.run(control.result_template()), "authentication_unavailable")
             probe.assert_not_called()

@@ -3,21 +3,20 @@
 import asyncio
 import csv
 import datetime as dt
-import getpass
 import importlib.metadata
 import io
 import json
 import logging
 import math
-import re
 import ssl
 import struct
 import sys
-import warnings
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.request import HTTPSHandler, ProxyHandler, build_opener
+
+import dhan_auth
 
 
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
@@ -193,8 +192,6 @@ def run(result):
         return "confirm_open_market"
     if dt.datetime.now(IST).date() > EXPIRY:
         return "contract_expired"
-    if not sys.stdin.isatty():
-        return "interactive_terminal_required"
     if (importlib.metadata.version("dhanhq"), importlib.metadata.version("websockets")) != ("2.3.0", "17.3"):
         return "unsupported_dependency_versions"
     try:
@@ -203,18 +200,13 @@ def run(result):
     except Exception:
         return "public_master_unavailable"
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", getpass.GetPassWarning)
-        try:
-            client_id = getpass.getpass("Dhan client ID (hidden): ")
-            token = getpass.getpass("Dhan access token (hidden): ")
-        except (getpass.GetPassWarning, EOFError):
-            return "hidden_input_unavailable"
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", client_id) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,4096}", token):
-        return "invalid_credential_format"
+    try:
+        credentials = dhan_auth.DhanAuth.from_env().get()
+    except dhan_auth.AuthError:
+        return "authentication_unavailable"
     if dt.datetime.now(IST).date() > EXPIRY:
         return "contract_expired"
-    probe(client_id, token, result)
+    probe(credentials.client_id, credentials.token, result)
     return result["status"]
 
 

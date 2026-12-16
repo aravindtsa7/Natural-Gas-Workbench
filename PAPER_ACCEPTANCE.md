@@ -36,7 +36,7 @@ The Dec 14 public master check at **21:42 IST** found NATGASMINI **375 CE**, exp
 | Separate reconnect run | Start about **10:40 IST** with cutoff **11:10 IST**. On a connected and warmed feed, use **Test Feed Reconnect** around **10:50 IST**, confirm fresh warm-up before entries, then manually Stop around **11:00** and record the actual time and outcome. |
 | Both runs | Same exact contract, confirmed IST session bounds, close-breakout v1 with lookback 3, ₹0.10 round-trip fee, ₹0.05 slippage per fill, ₹20 loss limit per price unit, 20-second max trade age, 5-second observation window. |
 
-1. Launch the isolated database in Windows CMD and open `http://127.0.0.1:8503` in Chrome. Verify the open session and active contract. Only you enter the client ID and token in the masked fields and click **Start Live Paper**.
+1. Configure Dhan credentials in the backend as described in [Dhan configuration and Ubuntu AWS deployment](DEPLOYMENT.md). Launch the isolated database in Windows CMD and open `http://127.0.0.1:8503` in Chrome. Verify the open session, active contract and masked Dhan status. Confirm and click **Start Live Paper**.
 
    ```cmd
    cd /d C:\Natural-Gas-Workbench

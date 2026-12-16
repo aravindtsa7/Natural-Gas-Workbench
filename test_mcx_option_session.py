@@ -1,15 +1,13 @@
 import csv
 import datetime as dt
-import getpass
 import io
 import json
 import tempfile
 import unittest
-import warnings
 from contextlib import redirect_stderr, redirect_stdout
 from decimal import Decimal, localcontext
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 from urllib.error import HTTPError
 
 import mcx_option_session as tool
@@ -39,7 +37,7 @@ class DhanRequestTests(unittest.TestCase):
         build.return_value.open.return_value = response
         result = tool.fetch_intraday("586795", MOCK_TOKEN)
         request = build.return_value.open.call_args.args[0]
-        self.assertIsInstance(build.call_args.args[0], tool.NoRedirect)
+        self.assertIsInstance(build.call_args.args[0], tool.dhan_auth.NoRedirect)
         self.assertEqual(request.full_url, "https://api.dhan.co/v2/charts/intraday")
         self.assertEqual(request.get_method(), "POST")
         self.assertEqual(request.get_header("Access-token"), MOCK_TOKEN)
@@ -60,7 +58,7 @@ class DhanRequestTests(unittest.TestCase):
                 with self.assertRaisesRegex(tool.SessionError, f"HTTP {code}") as result:
                     tool.fetch_intraday("586795", MOCK_TOKEN)
                 self.assertNotIn(MOCK_TOKEN, str(result.exception))
-        self.assertIsNone(tool.NoRedirect().redirect_request(None, None, 302, "", {}, "https://example.org"))
+        self.assertIsNone(tool.dhan_auth.NoRedirect().redirect_request(None, None, 302, "", {}, "https://example.org"))
 
     @patch.object(tool, "read_dhan")
     def test_rejects_malformed_or_duplicate_json_fields(self, read):
@@ -106,19 +104,6 @@ class DhanRequestTests(unittest.TestCase):
             }, MOCK_TOKEN)
         self.assertIn("[<omitted>, '2026-12-11T09:00:00+05:30', <omitted>]", console.getvalue())
         self.assertNotIn(MOCK_TOKEN, console.getvalue())
-
-    @patch.object(tool.sys, "stdin", Mock())
-    @patch.object(tool.getpass, "getpass")
-    def test_token_requires_hidden_interactive_input(self, prompt):
-        tool.sys.stdin.isatty.return_value = False
-        with self.assertRaisesRegex(tool.SessionError, "interactive terminal"):
-            tool.prompt_token()
-        prompt.assert_not_called()
-        tool.sys.stdin.isatty.return_value = True
-        prompt.side_effect = lambda _: warnings.warn("echo unsupported", getpass.GetPassWarning)
-        with self.assertRaisesRegex(tool.SessionError, "Hidden token entry"):
-            tool.prompt_token()
-
 
 class ValidationTests(unittest.TestCase):
     def test_requires_unique_current_master_contract_and_security_id(self):
@@ -289,12 +274,14 @@ class ExportTests(unittest.TestCase):
             self.assertFalse(output.exists())
 
     @patch.object(tool, "check_sample_window")
-    @patch.object(tool, "prompt_token", return_value=MOCK_TOKEN)
+    @patch.object(tool.dhan_auth.DhanAuth, "from_env")
     @patch.object(tool, "build_opener")
-    def test_full_cli_exports_only_normalized_rows_and_leaves_unknown_lots_blank(self, build, prompt, _):
+    def test_full_cli_exports_only_normalized_rows_and_leaves_unknown_lots_blank(self, build, from_env, _):
         for mode in ("valid", "invalid_volume", "api_error"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as scratch:
                 success = mode == "valid"
+                from_env.return_value = tool.dhan_auth.DhanAuth("export-fixture", MOCK_TOKEN,
+                                                               directory=Path(scratch) / "private")
                 bhavcopy = Path(scratch) / "bhavcopy.csv"
                 output = Path(scratch) / "sample.csv"
                 bhavcopy.write_text(BHAV_HEADER + BHAV_ROW, encoding="utf-8-sig")
@@ -322,6 +309,7 @@ class ExportTests(unittest.TestCase):
                 self.assertEqual(calls[0].args[0].full_url, tool.MASTER_URL)
                 self.assertIsNone(calls[0].args[0].get_header("Access-token"))
                 self.assertEqual(calls[1].args[0].full_url, tool.INTRADAY_URL)
+                self.assertEqual(calls[1].args[0].get_header("Access-token"), MOCK_TOKEN)
                 self.assertEqual(output.exists(), success)
                 if mode == "invalid_volume":
                     logged = console.getvalue()
@@ -338,7 +326,7 @@ class ExportTests(unittest.TestCase):
                     with redirect_stderr(io.StringIO()):
                         self.assertEqual(tool.main(args), 1)
                     self.assertEqual(output.read_text(encoding="utf-8").count("+05:30"), 2)
-        self.assertEqual(prompt.call_count, 3)
+        self.assertEqual(from_env.call_count, 3)
 
 
 if __name__ == "__main__":
