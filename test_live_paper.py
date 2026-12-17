@@ -40,6 +40,13 @@ REQUEST = {**CONTRACT._asdict(), "strategy": {"id": "close-breakout-v1", "parame
            "loss_limit": "20", "max_age": 90, "observation_window": 5, "confirmed": True}
 HTTP = build_opener(ProxyHandler({}))
 
+# AWS market-data captures on 2026-12-17 IST. Repacked from validated ticker fields and byte-checked.
+CAPTURED_TICKER_PAIR = bytes.fromhex(
+    "021000052bf40800cdcc0c4140ca236b 021000052bf4080000000c411aca236b")  # 17:10:49
+CAPTURED_TICKER_TRIPLE = bytes.fromhex(
+    "021000052bf40800cdcc10414dca236b 021000052bf40800cdcc10414dca236b "
+    "021000052bf40800cdcc10414dca236b")  # 17:11:01
+
 
 def instant(value):
     return dt.datetime.fromisoformat(f"{DAY}T{value}+05:30")
@@ -233,6 +240,23 @@ class LivePaperTests(unittest.TestCase):
         data = self.path.read_bytes()
         self.assertNotIn(FAKE_TOKEN.encode(), data)
         self.assertNotIn(FAKE_CLIENT.encode(), data)
+
+    def test_bundled_fresh_tickers_contribute_to_the_same_completed_bar(self):
+        key = self.start()
+        self.market.tick("09:00:01", 99)
+        self.market.deliver(packet("09:01:01", 100) + packet("09:01:02", 104), "09:01:03")
+        self.market.tick("09:01:02", 104, received="09:01:04")
+        self.market.tick("09:02:01", 101)
+        call(self.base, "stop", key)
+        audit = call(self.base, "export", key)
+        self.assertTrue(audit["verified"])
+        bar, = [event for event in audit["events"] if event["kind"] == "bar_completed"]
+        self.assertEqual(bar["observations"], {
+            "first": {"trade_at": instant("09:01:01").isoformat(), "received_at": instant("09:01:03").isoformat()},
+            "last": {"trade_at": instant("09:01:02").isoformat(), "received_at": instant("09:01:03").isoformat()},
+            "count": 2,
+        })
+        self.assertEqual(audit["state"]["transport"]["packet_types"], {"ticker": 5})
 
     def test_stale_disconnect_bounded_reconnect_duplicate_and_gap_restart_warmup(self):
         key = self.start(max_age=70, cutoff="09:15", end="09:17")
@@ -581,6 +605,33 @@ class DhanLivePacketTests(unittest.TestCase):
                 wire.decode(raw, CONTRACT)
             self.assertNotIn(FAKE_TOKEN, str(error.exception))
 
+    def test_message_uses_each_header_and_preserves_nontrade_packet_types(self):
+        old_close = struct.pack("<BHBIfI", 6, 16, 5, 586795, 104, 0)
+        status = struct.pack("<BHBI", 7, 8, 5, 0)
+        decoded = wire.decode_message(old_close + status + CAPTURED_TICKER_PAIR, CONTRACT)
+        self.assertEqual(decoded[:2], [(6, None), (7, None)])
+        self.assertEqual([(code, tick.traded_at.isoformat()) for code, tick in decoded[2:]], [
+            (2, "2026-12-17T17:10:48+05:30"), (2, "2026-12-17T17:10:10+05:30"),
+        ])
+
+    def test_message_rejects_invalid_packet_boundaries_and_identity(self):
+        good = packet("09:04:01", 105.25)
+        for suffix, category in (
+            (good[:7], "malformed_packet"),
+            (good[:-1], "malformed_packet"),
+            (struct.pack("<BHBI", 2, 0, 5, 586795), "malformed_packet"),
+            (struct.pack("<BHBI", 2, 8, 5, 586795), "malformed_packet"),
+            (struct.pack("<BHBI", 7, 16, 5, 0) + bytes(8), "malformed_packet"),
+            (packet("09:04:02", 104, key=586796), "contract_mismatch"),
+            (packet("09:04:02", 104, segment=2), "contract_mismatch"),
+            (struct.pack("<BHBI", 5, 12, 5, 586795) + bytes(4), "unexpected_packet"),
+            (disconnect_packet(807), "malformed_packet"),
+        ):
+            with self.subTest(suffix=suffix, category=category), self.assertRaises(wire.FeedError) as error:
+                wire.decode_message(good + suffix, CONTRACT)
+            self.assertEqual(error.exception.category, category)
+            self.assertFalse(error.exception.auth_rejected)
+
     @unittest.skipUnless(wire.websocket_client(), "Optional websockets dependency is needed for the transport regression")
     def test_pinned_tls_transport_never_retries_redirect_or_exposes_credentials(self):
         from websockets.datastructures import Headers
@@ -727,6 +778,9 @@ class DhanLiveServerTests(unittest.TestCase):
     def test_malformed_and_unexpected_frames_fail_closed(self):
         for message, category, packet_code in ((disconnect_packet(807)[:-1], "malformed_packet", 50),
                                                (struct.pack("<BHBI", 99, 8, 5, 586795), "unexpected_packet", "unknown"),
+                                               (packet("09:00:01", 105) + b"short", "malformed_packet", "unknown"),
+                                               (packet("09:00:01", 105) + packet("09:00:01", 106, key=586796),
+                                                "contract_mismatch", "unknown"),
                                                (FAKE_TOKEN, "unexpected_frame", "unknown")):
             with self.subTest(category=category), self.loopback(lambda ws: ws.send(message)):
                 audit = self.terminal_audit()
@@ -738,6 +792,40 @@ class DhanLiveServerTests(unittest.TestCase):
                 self.assertEqual(self.clock.waits, [])
                 self.assertEqual(audit["state"]["feed"], "Unavailable")
                 self.assertIsNone(audit["state"]["last_trade"])
+                self.assertEqual(audit["state"]["transport"]["packet_types"], {})
+
+    def test_captured_messages_continue_with_out_of_order_and_duplicate_guards(self):
+        next_message = threading.Event()
+
+        def send(ws):
+            ws.send(CAPTURED_TICKER_PAIR)
+            if next_message.wait(3):
+                ws.send(CAPTURED_TICKER_TRIPLE)
+                ws.wait_closed(timeout=3)
+
+        with self.loopback(send):
+            self.clock.current = dt.datetime.fromisoformat("2026-12-17T17:10:49+05:30")
+            key = self.dashboard.start({**REQUEST, "start": "17:10", "cutoff": "17:15", "end": "17:16", "max_age": 20})["id"]
+
+            def received(count):
+                state = self.dashboard.view(key, verify=False)["state"]
+                return state if state["transport"]["packet_types"].get("ticker") == count else None
+
+            state = wait_for(lambda: received(2))
+            self.assertTrue(state["active"])
+            self.assertEqual(state["feed"], "Timestamp rejected")
+            self.assertEqual(state["last_trade"]["trade_at"], "2026-12-17T17:10:48+05:30")
+            self.assertEqual(state["transport"]["last_ticker"]["trade_at"], "2026-12-17T17:10:10+05:30")
+            self.clock.current = dt.datetime.fromisoformat("2026-12-17T17:11:02+05:30")
+            next_message.set()
+            state = wait_for(lambda: received(5))
+            self.assertEqual(state["last_trade"]["trade_at"], "2026-12-17T17:11:01+05:30")
+            self.assertEqual(state["feed"], "Warming up")
+            self.dashboard.stop(key)
+            audit = self.dashboard.view(key, export=True)
+            self.assertEqual(self.failures(audit), [])
+            self.assertEqual(len(self.connections), 1)
+            self.assertEqual(audit["state"]["trades"], [])
 
     def test_provider_auth_disconnect_refreshes_and_resubscribes_with_new_token(self):
         def send(ws):

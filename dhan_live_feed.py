@@ -130,15 +130,7 @@ def provider_disconnect(message):
                      dhan_packet_code=50, dhan_reason_code=reason if reason in DISCONNECT else None)
 
 
-def decode(message, contract):
-    failure = provider_disconnect(message)
-    if failure is not None:
-        raise failure
-    if not isinstance(message, bytes):
-        raise FeedError("Unexpected Dhan market-data frame.", stage="decode", category="unexpected_frame")
-    if len(message) < HEADER.size:
-        raise FeedError("Truncated Dhan market-data frame.", stage="decode", category="malformed_packet")
-    code, _, segment, key = HEADER.unpack_from(message)
+def _decode_packet(message, contract, code, segment, key):
     if code == 7 and len(message) == HEADER.size:  # Market status provides no trade timestamp.
         return None
     if code not in (2, 6, 7):
@@ -154,6 +146,39 @@ def decode(message, contract):
     if not math.isfinite(price) or not 0 < price < 1_000_000_000 or not timestamp:
         raise FeedError("Dhan ticker contains an invalid last trade price or time.", stage="decode", category="invalid_ticker")
     return Tick(str(key), segment, dt.datetime.fromtimestamp(timestamp, IST), Decimal.from_float(price))
+
+
+def decode_message(message, contract):
+    """Validate all packets in one WebSocket message before handing any to the caller."""
+    failure = provider_disconnect(message)
+    if failure is not None:
+        raise failure
+    if not isinstance(message, bytes):
+        raise FeedError("Unexpected Dhan market-data frame.", stage="decode", category="unexpected_frame")
+    packets = []
+    offset = 0
+    while True:
+        remaining = len(message) - offset
+        if remaining < HEADER.size:
+            raise FeedError("Truncated Dhan market-data frame.", stage="decode", category="malformed_packet")
+        code, size, segment, key = HEADER.unpack_from(message, offset)
+        if not HEADER.size <= size <= remaining:
+            raise FeedError("Invalid Dhan packet length in WebSocket message.", stage="decode", category="malformed_packet")
+        if code == 50:
+            raise FeedError("Unexpected bundled Dhan disconnect packet.", stage="decode",
+                            category="malformed_packet", dhan_packet_code=50)
+        end = offset + size
+        packets.append((code, _decode_packet(message[offset:end], contract, code, segment, key)))
+        if end == len(message):
+            return packets
+        offset = end
+
+
+def decode(message, contract):
+    packets = decode_message(message, contract)
+    if len(packets) != 1:
+        raise FeedError("Unexpected Dhan ticker packet layout.", stage="decode", category="malformed_packet")
+    return packets[0][1]
 
 
 def websocket_client():

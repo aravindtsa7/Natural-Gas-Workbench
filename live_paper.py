@@ -179,6 +179,16 @@ class Observations:
                                              connection=transport["connections"], **stamps))
         return events
 
+    def receive_packets(self, packets, received, latency):
+        events = []
+        for code, tick in packets:
+            if not self.state["active"]:
+                break
+            kind = {2: "ticker", 6: "previous_close", 7: "market_status"}[code]
+            events.extend(self.packet(kind, tick, received))
+            events.extend(self.observe(tick, received) if tick is not None else self.check(received))
+        return events + self.sample_pong(latency, received)
+
     def quote(self, tick, spread, received):
         events = self.check(received)
         if not self.state["active"]:
@@ -529,15 +539,12 @@ class Dashboard:
                                 if failure is not None:
                                     raise failure
                                 continue
-                            tick = wire.decode(raw, contract)
-                            if tick is not None:
+                            packets = wire.decode_message(raw, contract)
+                            if any(tick is not None for _, tick in packets):
                                 self.auth.verified(credentials)
                                 auth_retried = False
-                            kind = {2: "ticker", 6: "previous_close", 7: "market_status"}[raw[0]]
                             self.transition(lambda e, now: [] if self.reconnect.is_set() else
-                                            e.packet(kind, tick, received) +
-                                            (e.observe(tick, received) if tick is not None else e.check(received)) +
-                                            e.sample_pong(getattr(stream, "latency", None), received))
+                                            e.receive_packets(packets, received, getattr(stream, "latency", None)))
                 except wire.FeedError as failure:
                     if failure.auth_rejected:
                         if not auth_retried:
