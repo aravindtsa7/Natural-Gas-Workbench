@@ -7,6 +7,7 @@ import json
 import math
 import re
 import sqlite3
+import threading
 import time
 from collections import Counter
 from contextlib import closing
@@ -32,29 +33,41 @@ class ChartError(ValueError):
 
 
 class FetchPacer:
-    """Access is serialized by the app's Dhan load lock."""
+    """Share a request budget across charts and live research in this process."""
 
     def __init__(self):
+        self.lock = threading.RLock()
         self.next_fetch = 0
         self.limited_until = 0
+        self.day = None
+        self.requests = 0
 
     def check_cooldown(self):
-        now = time.monotonic()
-        if now < self.limited_until:
-            seconds = math.ceil(self.limited_until - now)
-            raise ChartError(f"Dhan requested a rate-limit wait. Try again in {seconds} seconds.", 429,
-                             outcome="request_failed", stop_batch=True)
+        with self.lock:
+            now = time.monotonic()
+            if now < self.limited_until:
+                seconds = math.ceil(self.limited_until - now)
+                raise ChartError(f"Dhan requested a rate-limit wait. Try again in {seconds} seconds.", 429,
+                                 outcome="request_failed", stop_batch=True)
+            day = today_ist()
+            if day != self.day:
+                self.day, self.requests = day, 0
+            if self.requests >= 100_000:
+                raise ChartError("The local Dhan Data API daily request budget is exhausted.", 429,
+                                 outcome="request_failed", stop_batch=True)
 
     def before_fetch(self):
-        self.check_cooldown()
-        now = time.monotonic()
-        if now < self.next_fetch:
-            time.sleep(self.next_fetch - now)
-        self.next_fetch = time.monotonic() + 0.25  # 4 starts/sec, below Dhan's 5 Data API requests/sec.
+        with self.lock:
+            self.check_cooldown()
+            now = time.monotonic()
+            if now < self.next_fetch:
+                time.sleep(self.next_fetch - now)
+            self.requests += 1
+            self.next_fetch = time.monotonic() + 0.25  # 4 starts/sec, below Dhan's 5 Data API requests/sec.
 
     def defer(self, seconds):
-        if seconds is not None:
-            self.limited_until = max(self.limited_until, time.monotonic() + seconds)
+        with self.lock:
+            self.limited_until = max(self.limited_until, time.monotonic() + max(1, seconds if seconds is not None else 5))
 
 
 class Contract(NamedTuple):
@@ -297,18 +310,33 @@ def response_date_summary(payload):
             "date_counts": dict(sorted(Counter(ts.date().isoformat() for ts in decoded).items()))}
 
 
-def fetch_session(store, contract, session, auth, pacer, *, trace=None):
-    session_key = session.isoformat()
-    expiry = iso_date(contract.expiry)
-    if expiry < today_ist():
-        raise ChartError("This option has expired. Previously saved charts can still be opened.", stop_batch=True)
-    # A date-only upper bound can include the next session. Same-day IST times
-    # kept the live Dec 10 MCX response on the requested date.
-    if trace is not None:
-        trace.update(dhan.intraday_date_bounds(session, same_ist_day=True))
-    try:
-        payload = dhan.authenticated_intraday(auth, contract.security_id, before_fetch=pacer.before_fetch,
-                                             session=session, same_ist_day=True)
+class IntradayBatch(NamedTuple):
+    candles: list[dhan.Candle]
+    requested_at: dt.datetime
+    date_only: bool
+
+
+def read_intraday(contract, session, auth, pacer, *, trace=None, clock=None,
+                  date_only=False, allow_fallback=True, require_order=False, stopped=None):
+    """Fetch an exact contract, validating the primary response before considering a fallback."""
+    requested_at = None
+
+    def before_fetch():
+        nonlocal requested_at
+        dhan_auth.check_cancelled(stopped)
+        pacer.before_fetch()
+        dhan_auth.check_cancelled(stopped)
+        requested_at = clock() if clock is not None else dt.datetime.now(dhan.IST)
+
+    def fetch(use_dates):
+        options = dhan.intraday_date_bounds(session, same_ist_day=not use_dates)
+        if trace is not None:
+            trace.update(options)
+            if use_dates:
+                trace["date_only"] = True
+        pacer.check_cooldown()
+        payload = dhan.authenticated_intraday(auth, contract.security_id, before_fetch=before_fetch,
+                                             session=session, same_ist_day=not use_dates, stopped=stopped)
         if trace is not None:
             trace.update(response_date_summary(payload))
         if isinstance(payload, dict):
@@ -317,30 +345,50 @@ def fetch_session(store, contract, session, auth, pacer, *, trace=None):
             if any(k in payload for k in ("errorCode", "errorMessage", "error")) or (
                     "status" in payload and payload["status"] not in ("success", "SUCCESS")):
                 code = payload.get("errorCode")
-                if code in ("DH-902", "DH-903", "DH-904"):
+                if code in ("DH-904", "805", 805):
+                    pacer.defer(None)
+                    raise ChartError("Dhan reported a rate limit. Wait before retrying.", 429,
+                                     outcome="request_failed", stop_batch=True)
+                if code in ("DH-902", "DH-903"):
                     messages = {"DH-902": "Dhan rejected data access (DH-902).",
-                                "DH-903": "Dhan rejected segment access (DH-903).",
-                                "DH-904": "Dhan reported a rate limit (DH-904). Wait before retrying."}
+                                "DH-903": "Dhan rejected segment access (DH-903)."}
                     raise ChartError(messages[code], 502, outcome="request_failed", stop_batch=True)
                 raise ChartError("Dhan intraday returned an error or an unexpected response.", 502,
                                  outcome="request_failed")
         candles = dhan.normalize_intraday(payload, session=session, security_id=contract.security_id,
-                    expiry=expiry, strike=Decimal(contract.strike), side=contract.side, bounds=None)
+                    expiry=iso_date(contract.expiry), strike=Decimal(contract.strike), side=contract.side,
+                    bounds=None, allow_next_day=use_dates, deduplicate=require_order or use_dates,
+                    require_order=require_order or use_dates)
+        if any(p >= 1_000_000_000 for c in candles for p in c.prices):
+            raise dhan.SessionError("Dhan returned a price outside the supported chart range.")
+        return IntradayBatch(candles, requested_at, use_dates)
+
+    try:
+        batch = fetch(date_only)
+        if not batch.candles and not date_only and allow_fallback:
+            batch = fetch(True)
+        return batch
     except dhan_auth.AuthError as exc:
         raise ChartError(str(exc), 502, outcome="request_failed", stop_batch=True) from None
     except dhan.DhanRequestError as exc:
         if exc.status == 429:
             pacer.defer(exc.retry_after)
-        message = str(exc) + (" Wait before retrying." if exc.status == 429 else "")
-        raise ChartError(message, 502, outcome="request_failed", stop_batch=exc.status in (401, 403, 429)) from None
+            raise ChartError("Dhan historical data returned HTTP 429. Wait before retrying.", 429,
+                             outcome="request_failed", stop_batch=True) from None
+        raise ChartError(str(exc), 502, outcome="request_failed", stop_batch=exc.status in (401, 403)) from None
     except dhan.SessionError as exc:
         raise ChartError(str(exc), 502) from None
+
+
+def fetch_session(store, contract, session, auth, pacer, *, trace=None):
+    session_key = session.isoformat()
+    if iso_date(contract.expiry) < today_ist():
+        raise ChartError("This option has expired. Previously saved charts can still be opened.", stop_batch=True)
+    candles = read_intraday(contract, session, auth, pacer, trace=trace, allow_fallback=False).candles
     if not candles:
         raise ChartError("Dhan returned no bars for this contract and IST date.", 422, outcome="no_bars")
     if not any(c.raw_volume > 0 for c in candles):
         raise ChartError("Dhan returned no traded minute candles for that exact contract and IST date.", 422)
-    if any(p >= 1_000_000_000 for c in candles for p in c.prices):
-        raise ChartError("Dhan returned a price outside the supported chart range.", 502)
     rows = [(c.timestamp.isoformat(), *map(str, c.prices), str(c.raw_volume)) for c in candles]
     # Prepare the response before publishing the snapshot. Another process may have saved it meanwhile.
     response = chart_response((0, *contract, session_key, len(rows)), rows, cached=False)

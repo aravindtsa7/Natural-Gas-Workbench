@@ -122,7 +122,7 @@ def server(db,port,*,live_feed=None,live_clock=None,auth=None):
     dhan_lock=threading.Lock()
     dhan_pacer=dhan_chart.FetchPacer()
     auth=auth if auth is not None else dhan_auth.DhanAuth.from_env()
-    live_dashboard=live_paper.Dashboard(store,live_feed,live_clock,auth=auth)
+    live_dashboard=live_paper.Dashboard(store,live_feed,live_clock,auth=auth,history_pacer=dhan_pacer)
     from http.server import BaseHTTPRequestHandler
     class Handler(BaseHTTPRequestHandler):
         def output(self,x,code=200,*,no_store=False):

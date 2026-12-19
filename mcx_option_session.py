@@ -240,24 +240,29 @@ def fetch_intraday(security_id, token, *, session=SESSION, diagnostics=False, sa
     return payload
 
 
-def authenticated_intraday(auth, security_id, *, before_fetch=lambda: None, **options):
-    credentials = auth.get()
+def authenticated_intraday(auth, security_id, *, before_fetch=lambda: None, stopped=None, **options):
+    auth_options = {"stopped": stopped} if stopped is not None else {}
+    dhan_auth.check_cancelled(stopped)
+    credentials = auth.get(**auth_options)
     for attempt in range(2):
         before_fetch()
+        dhan_auth.check_cancelled(stopped)
         try:
             payload = fetch_intraday(security_id, credentials.token, **options)
         except DhanRequestError as exc:
             if not dhan_auth.is_auth_rejection(exc.status, exc.auth_code):
                 raise
         else:
+            dhan_auth.check_cancelled(stopped)
             if dhan_auth.provider_auth_code(payload) is None:
                 if isinstance(payload, dict) and "timestamp" in payload:
                     auth.verified(credentials)
                 return payload
+        dhan_auth.check_cancelled(stopped)
         if attempt == 0:
-            credentials = auth.get(rejected=credentials)
+            credentials = auth.get(rejected=credentials, **auth_options)
         else:
-            auth.reject(credentials)
+            auth.reject(credentials, **auth_options)
     raise dhan_auth.AuthError("Dhan rejected historical data authentication after one retry.")
 
 
@@ -292,7 +297,8 @@ def candle_time_ist(value):
 
 
 def normalize_intraday(payload, *, session=SESSION, security_id=SECURITY_ID, expiry=EXPIRY,
-                       strike=STRIKE, side=SIDE, bounds=(SESSION_OPEN, SESSION_CLOSE)):
+                       strike=STRIKE, side=SIDE, bounds=(SESSION_OPEN, SESSION_CLOSE),
+                       allow_next_day=False, deduplicate=False, require_order=False):
     if not isinstance(payload, dict) or any(k in payload for k in ("errorCode", "errorMessage", "error")):
         raise SessionError("Dhan intraday returned an error or an unexpected response.")
     if "status" in payload and payload["status"] not in ("success", "SUCCESS"):
@@ -320,14 +326,18 @@ def normalize_intraday(payload, *, session=SESSION, security_id=SECURITY_ID, exp
     if not all(isinstance(column, list) for column in columns) or len({len(c) for c in columns}) != 1:
         raise SessionError("Dhan intraday requires six equally sized candle arrays.")
     candles = {}
+    previous = None
     for epoch, opening, high, low, closing, volume in zip(*columns):
         timestamp = candle_time_ist(epoch)
-        if timestamp.date() != session:
+        date = timestamp.date()
+        spillover = allow_next_day and date == session + dt.timedelta(days=1)
+        if date != session and not spillover:
             raise SessionError(f"Dhan returned a candle outside the requested IST date ({timestamp.isoformat()}).")
-        if timestamp.second or (bounds is not None and not bounds[0] <= timestamp < bounds[1]):
+        if timestamp.second or (not spillover and bounds is not None and not bounds[0] <= timestamp < bounds[1]):
             raise SessionError(f"Dhan returned a timestamp outside the MCX minute grid ({timestamp.isoformat()}).")
-        if timestamp in candles:
-            raise SessionError(f"Duplicate Dhan timestamp ({timestamp.isoformat()}).")
+        if require_order and previous is not None and timestamp < previous:
+            raise SessionError("Dhan intraday timestamps are out of order.")
+        previous = timestamp
         prices = (opening, high, low, closing)
         if any(type(p) not in (int, Decimal) or not Decimal(p).is_finite() or p < 0 for p in prices):
             raise SessionError("Dhan candle prices must be finite non-negative numbers.")
@@ -338,8 +348,11 @@ def normalize_intraday(payload, *, session=SESSION, security_id=SECURITY_ID, exp
         raw_volume = Decimal(volume)
         if not raw_volume.is_finite() or raw_volume < 0:
             raise SessionError("Dhan candle volume must be a finite non-negative number.")
-        candles[timestamp] = Candle(timestamp, prices, raw_volume)
-    return [candles[key] for key in sorted(candles)]
+        candle = Candle(timestamp, prices, raw_volume)
+        if timestamp in candles and (not deduplicate or candles[timestamp] != candle):
+            raise SessionError(f"Duplicate or conflicting Dhan timestamp ({timestamp.isoformat()}).")
+        candles[timestamp] = candle
+    return [candles[key] for key in sorted(candles) if key.date() == session]
 
 
 def missing_ranges(candles):

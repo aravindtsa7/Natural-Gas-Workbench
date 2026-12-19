@@ -41,6 +41,15 @@ class AuthError(Exception):
     """Authentication failure with a credential-free message."""
 
 
+class AuthCancelled(InterruptedError):
+    """The run stopped before it could use authentication."""
+
+
+def check_cancelled(stopped):
+    if stopped is not None and stopped.is_set():
+        raise AuthCancelled
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -125,8 +134,9 @@ def check_state_path(path, *, directory=False):
 
 
 @contextmanager
-def token_lock(directory):
+def token_lock(directory, *, stopped=None):
     # Adapted from dhan-bot's msvcrt/flock lock. The file stays in place between users.
+    check_cancelled(stopped)
     if os.name == "nt":
         dhan_windows_acl.create_private_directory(directory)
     else:
@@ -153,6 +163,7 @@ def token_lock(directory):
 
         deadline = time.monotonic() + 15
         while True:
+            check_cancelled(stopped)
             try:
                 acquire()
                 break
@@ -161,8 +172,12 @@ def token_lock(directory):
                     raise
                 if time.monotonic() >= deadline:
                     raise AuthError("Dhan authentication is busy. Try again shortly.") from None
-                time.sleep(.05)
+                if stopped is None:
+                    time.sleep(.05)
+                else:
+                    stopped.wait(.05)
         # Closing the descriptor releases the OS lock, including on process exit.
+        check_cancelled(stopped)
         yield
 
 
@@ -248,7 +263,7 @@ class DhanAuth:
         return {"binding": self._binding, "token": self._seed, "expires_at": token_expiry(self._seed),
                 "rejected": False, "retry_at": 0}
 
-    def _issue(self, current):
+    def _issue(self, current, *, before_request, stopped=None):
         headers = {"Accept": "application/json"}
         if self._can_generate:
             # Reuse dhan-bot's guard against submitting a code about to roll over.
@@ -256,7 +271,11 @@ class DhanAuth:
                 totp = pyotp.TOTP(self._secret)
                 remaining = totp.interval - time.time() % totp.interval
                 if remaining < 3:
-                    time.sleep(remaining + .2)
+                    if stopped is None:
+                        time.sleep(remaining + .2)
+                    else:
+                        stopped.wait(remaining + .2)
+                        check_cancelled(stopped)
                 code = totp.now()
             except (ValueError, TypeError):
                 raise AuthError("Dhan TOTP configuration is invalid.") from None
@@ -264,6 +283,7 @@ class DhanAuth:
             request = Request(f"{GENERATE}?{params}", headers=headers, method="POST")
         else:
             request = Request(RENEW, headers={**headers, "access-token": current, "dhanClientId": self._client_id})
+        before_request()
         payload = auth_request(request)
         token = payload.get("accessToken") if isinstance(payload, dict) else None
         if (not isinstance(token, str) or not TOKEN.fullmatch(token) or token == current
@@ -282,7 +302,8 @@ class DhanAuth:
     def _credentials(self, state):
         return Credentials(self._client_id, state["token"], state["expires_at"])
 
-    def get(self, rejected=None):
+    def get(self, rejected=None, *, stopped=None):
+        check_cancelled(stopped)
         if not self.configured:
             raise AuthError("Configure Dhan authentication on the backend.")
         try:
@@ -293,8 +314,9 @@ class DhanAuth:
                 now = time.time()
                 expiry = state["expires_at"]
                 if self._active(state, now) and (expiry is None or expiry > now + REFRESH_MARGIN):
+                    check_cancelled(stopped)
                     return self._credentials(state)
-            with token_lock(self._directory):
+            with token_lock(self._directory, stopped=stopped):
                 state = self._state()
                 now = int(time.time())
                 newly_rejected = rejected is not None and state["token"] == rejected.token and not state["rejected"]
@@ -302,6 +324,7 @@ class DhanAuth:
                     state["rejected"] = True
                 active = self._active(state, now)
                 expiry = state["expires_at"]
+                check_cancelled(stopped)
                 if active and (expiry is None or expiry > now + REFRESH_MARGIN or state["retry_at"] > now):
                     return self._credentials(state)
                 if not self._can_generate and not active:
@@ -312,32 +335,45 @@ class DhanAuth:
                     if newly_rejected:
                         write_state(self._path, state)
                     raise AuthError("Dhan authentication is cooling down after a failed attempt.")
-                # Persist the attempt before contacting Dhan. A crashed or unsuccessful writer
-                # cannot cause waiting processes to immediately repeat token issuance.
-                state["retry_at"] = now + COOLDOWN
-                write_state(self._path, state)
+                def begin_issue():
+                    # This cancellation check is the launch boundary. Once it is
+                    # passed, finish the shared cache transaction even if the run stops.
+                    check_cancelled(stopped)
+                    state["retry_at"] = int(time.time()) + COOLDOWN
+                    write_state(self._path, state)
+
                 try:
-                    token, expiry = self._issue(state["token"])
+                    token, expiry = self._issue(state["token"], before_request=begin_issue, stopped=stopped)
                 except AuthError:
+                    check_cancelled(stopped)
+                    if state["retry_at"] <= now:
+                        begin_issue()  # Retain cooldown on local preparation failure.
                     if self._active(state, time.time()):
                         return self._credentials(state)
                     raise
                 state.update(token=token, expires_at=expiry, rejected=False, retry_at=0)
                 write_state(self._path, state)
+                check_cancelled(stopped)
                 return self._credentials(state)
+        except AuthCancelled:
+            raise
         except OSError:
             raise AuthError("Dhan could not access private backend token storage.") from None
 
-    def reject(self, credentials):
+    def reject(self, credentials, *, stopped=None):
         """Stop reusing the rejected token without invalidating a peer's replacement."""
-        if self._verified == credentials.token:
-            self._verified = None
+        check_cancelled(stopped)
         try:
-            with token_lock(self._directory):
+            with token_lock(self._directory, stopped=stopped):
                 state = self._state()
+                check_cancelled(stopped)
+                if self._verified == credentials.token:
+                    self._verified = None
                 if state["token"] == credentials.token:
                     state.update(rejected=True, retry_at=int(time.time()) + COOLDOWN)
                     write_state(self._path, state)
+        except AuthCancelled:
+            raise
         except OSError:
             raise AuthError("Dhan could not access private backend token storage.") from None
 

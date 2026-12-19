@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from decimal import Decimal
 from email.message import Message
 from http import HTTPStatus
 from pathlib import Path
@@ -173,6 +174,72 @@ def wait_for(condition, timeout=5):
 def breakout(market):
     for at, price in (("09:00:01", 200), ("09:01:01", 100), ("09:02:01", 101), ("09:03:01", 105), ("09:04:01", 108)):
         market.tick(at, price)
+
+
+class ObservedEntryParityTests(unittest.TestCase):
+    def warm_observed(self, transport, *, window=5):
+        start = instant("08:59:59")
+        _, plan = live.settings({**REQUEST, "transport": transport, "observation_window": window}, start)
+        engine = live.Observations(plan, start)
+        if transport == wire.WEBSOCKET:
+            engine.connected(start)
+
+        def receive(received, *trades):
+            if transport == wire.WEBSOCKET:
+                frame = b"".join(packet(trade_at, price) for trade_at, price in trades)
+                return engine.receive_packets(wire.decode_message(frame, CONTRACT), instant(received), None)
+            (trade_at, price), = trades
+            tick = wire.Tick(CONTRACT.security_id, wire.MCX, instant(trade_at), Decimal(price))
+            return engine.quote(tick, "0.25", instant(received))
+
+        for when, price in (("09:00:01", 200), ("09:01:01", 100), ("09:02:01", 101), ("09:03:01", 105)):
+            receive(when, (when, price))
+        return engine, receive
+
+    def test_websocket_bundled_predecision_trade_cannot_fill(self):
+        engine, receive = self.warm_observed(wire.WEBSOCKET)
+        events = receive("09:04:03", ("09:04:01", 108), ("09:04:02", 106))
+        signal = engine.state["pending"]["signal"]
+        self.assertEqual(signal["observed_trigger_trade_at"], instant("09:04:01").isoformat())
+        self.assertEqual(signal["decided_at"], instant("09:04:03").isoformat())
+        self.assertEqual(engine.state["last_trade"]["trade_at"], instant("09:04:02").isoformat())
+        self.assertEqual(engine.state["last_trade"]["observed_at"], signal["decided_at"])
+        self.assertNotIn("entry", [event["kind"] for event in events])
+        self.assertIsNone(engine.state["position"])
+
+        events = receive("09:04:04", ("09:04:04", 107))
+        entry, = [event["position"]["entry"] for event in events if event["kind"] == "entry"]
+        self.assertEqual(entry["observed_price"], "107")
+        self.assertEqual(entry["trade_at"], instant("09:04:04").isoformat())
+
+    def test_rest_quote_received_after_decision_cannot_fill_on_an_earlier_trade(self):
+        engine, receive = self.warm_observed(wire.REST_QUOTE)
+        receive("09:04:02.250", ("09:04:01", 108))
+        signal = engine.state["pending"]["signal"]
+        self.assertEqual(signal["observed_trigger_trade_at"], instant("09:04:01").isoformat())
+        self.assertEqual(signal["decided_at"], instant("09:04:02.250").isoformat())
+        events = receive("09:04:02.750", ("09:04:02", 106))
+        self.assertEqual(engine.state["last_trade"]["trade_at"], instant("09:04:02").isoformat())
+        self.assertEqual(engine.state["last_trade"]["observed_at"], instant("09:04:02.750").isoformat())
+        self.assertNotIn("entry", [event["kind"] for event in events])
+        self.assertIsNone(engine.state["position"])
+
+        events = receive("09:04:04", ("09:04:04", 107))
+        entry, = [event["position"]["entry"] for event in events if event["kind"] == "entry"]
+        self.assertEqual(entry["observed_price"], "107")
+        self.assertEqual(entry["trade_at"], instant("09:04:04").isoformat())
+
+    def test_both_transports_keep_causal_fill_and_configured_observed_window(self):
+        for transport in (wire.WEBSOCKET, wire.REST_QUOTE):
+            for window, fill_at in ((5, "09:04:02"), (20, "09:04:07")):
+                with self.subTest(transport=transport, window=window):
+                    engine, receive = self.warm_observed(transport, window=window)
+                    receive("09:04:01", ("09:04:01", 108))
+                    self.assertEqual(engine.state["pending"]["deadline"], instant(f"09:04:{window:02}").isoformat())
+                    events = receive(fill_at, (fill_at, 106))
+                    entry, = [event["position"]["entry"] for event in events if event["kind"] == "entry"]
+                    self.assertEqual(entry["observed_price"], "106")
+                    self.assertEqual(entry["trade_at"], instant(fill_at).isoformat())
 
 
 class LivePaperTests(unittest.TestCase):
@@ -452,6 +519,9 @@ class RestQuotePollTests(unittest.TestCase):
         self.responses = queue.Queue()
         self.requests = []
         self.quote_tokens = []
+        # No TLS connection occurs in this fixture. Keep Windows trust-store
+        # loading out of the fake-clock polling and timeout assertions.
+        self.enterContext(patch.object(wire.rest_quote, "ssl"))
         build = self.enterContext(patch.object(wire.rest_quote, "build_opener"))
         build.return_value.open.side_effect = self.quote_http
         # REST uses the pinned option, even when the optional WebSocket backend is unavailable.
@@ -562,7 +632,8 @@ class RestQuotePollTests(unittest.TestCase):
             self.responses.put((401, {"status": "failure", "errorCode": "DH-901", "errorMessage": FAKE_TOKEN}, "09:00:01", None))
         with patch.object(self.auth, "_issue", return_value=(ROTATED_TOKEN, 253402300000)) as issue:
             audit = self.terminal(self.start_quote())
-        issue.assert_called_once_with(FAKE_TOKEN)
+        issue.assert_called_once()
+        self.assertEqual(issue.call_args.args, (FAKE_TOKEN,))
         self.assert_quote_routes(2)
         self.assertEqual(self.quote_tokens, [FAKE_TOKEN, ROTATED_TOKEN])
         self.assertEqual(audit["state"]["feed"], "Unavailable")
@@ -841,7 +912,8 @@ class DhanLiveServerTests(unittest.TestCase):
                 key = self.dashboard.start(REQUEST)["id"]
                 wait_for(lambda: self.dashboard.view(key, verify=False)["state"]["transport"]["first_ticker"])
                 self.dashboard.stop(key)
-            issue.assert_called_once_with(FAKE_TOKEN)
+            issue.assert_called_once()
+            self.assertEqual(issue.call_args.args, (FAKE_TOKEN,))
             audit = self.dashboard.view(key, export=True)
             self.assertEqual(self.socket_tokens, [FAKE_TOKEN, ROTATED_TOKEN])
             self.assertEqual(len(self.subscriptions), 2)
@@ -869,7 +941,8 @@ class DhanLiveServerTests(unittest.TestCase):
                 clock.epoch += 250
                 wait_for(lambda: len(self.subscriptions) == 2)
                 self.dashboard.stop(key)
-            issue.assert_called_once_with(seed)
+            issue.assert_called_once()
+            self.assertEqual(issue.call_args.args, (seed,))
             audit = self.dashboard.view(key, export=True)
             self.assertEqual(self.socket_tokens, [seed, ROTATED_TOKEN])
             self.assertTrue(any("access token rotated" in event["reason"] for event in audit["events"]))

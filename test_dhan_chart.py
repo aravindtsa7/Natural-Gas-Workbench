@@ -203,7 +203,8 @@ class DhanHTTPTests(unittest.TestCase):
         self.upstream.assert_not_called()
         with patch.object(self.auth, "_issue", return_value=(replacement, 253402300000)) as issue:
             self.assertEqual(self.load()["candle_count"], 2)
-        issue.assert_called_once_with(TOKEN)
+        issue.assert_called_once()
+        self.assertEqual(issue.call_args.args, (TOKEN,))
         self.assertEqual(tokens, [TOKEN, replacement])
         self.assertEqual(self.call("status"), {"state": "connected", "client_id": "********"})
         for secret in (TOKEN, CLIENT, replacement):
@@ -376,6 +377,7 @@ class DhanHTTPTests(unittest.TestCase):
                  (b"", 429, {"Retry-After": "20"})]
         for body, status, headers in plans:
             with self.subTest(status=status):
+                self.serve()  # Each provider rejection gets its own request budget and cooldown.
                 (self.auth_directory / "dhan-token.json").unlink(missing_ok=True)
                 self.by_date = {"2026-12-10": (body, status, headers)}
                 before = len(self.fetched_dates)

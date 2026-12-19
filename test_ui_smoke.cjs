@@ -72,6 +72,14 @@ async function main() {
     assert.match(find('#lpDetail').innerHTML,/PAPER ONLY \/ UNVALIDATED STRATEGY/);
     await click('liveStop');
     assert.match(find('#message').textContent,/Paper feed stopped/);
+    fill({lpCandleSource:'dhan_historical',lpObservation:'20'});
+    find('#lpConfirmed').checked=true;
+    await click('liveStart');
+    assert.match(find('#lpDetail').innerHTML,/Dhan historical 1-minute \(shadow only\)/);
+    assert.match(find('#lpDetail').innerHTML,/Observation window 20 seconds/);
+    assert.match(find('#lpDetail').innerHTML,/Historical shadow signal deadline <strong>5 seconds after candle close/);
+    await click('liveStop');
+    assert.match(find('#message').textContent,/Paper feed stopped/);
     return;
   }
   if (process.argv.includes('--library')) {

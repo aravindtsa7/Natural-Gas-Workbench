@@ -1,0 +1,69 @@
+{
+  "source": "Phase-1C.5A-audit-evidence.zip / latency.jsonl",
+  "source_sha256": "91906e269c9e0546a5f6ba7823e38adfd9a16df4ef1d8a5e104ce2931c2cd122",
+  "minute": "2026-12-18T23:39:00+05:30",
+  "contract": {
+    "security_id": "586757",
+    "expiry": "2026-12-23",
+    "strike": "360",
+    "side": "CE",
+    "symbol": "NATGASMINI",
+    "instrument": "OPTFUT"
+  },
+  "polls": [
+    {
+      "n": 891,
+      "requested_at": "2026-12-18T23:39:59.376320+05:30",
+      "parsed_at": "2026-12-18T23:39:59.425851+05:30",
+      "covered": false,
+      "open": true,
+      "updates": []
+    },
+    {
+      "n": 892,
+      "requested_at": "2026-12-18T23:40:00.427475+05:30",
+      "parsed_at": "2026-12-18T23:40:00.476134+05:30",
+      "covered": true,
+      "open": false,
+      "updates": [
+        {
+          "minute": "2026-12-18T23:39:00+05:30",
+          "ohlc": [
+            "3.35",
+            "3.35",
+            "3.3",
+            "3.3"
+          ],
+          "volume": "86.0"
+        }
+      ]
+    },
+    {
+      "n": 893,
+      "requested_at": "2026-12-18T23:40:01.477772+05:30",
+      "parsed_at": "2026-12-18T23:40:01.527682+05:30",
+      "covered": true,
+      "open": false,
+      "updates": [
+        {
+          "minute": "2026-12-18T23:39:00+05:30",
+          "ohlc": [
+            "3.35",
+            "3.35",
+            "3.3",
+            "3.3"
+          ],
+          "volume": "88.0"
+        }
+      ]
+    },
+    {
+      "n": 894,
+      "requested_at": "2026-12-18T23:40:02.529290+05:30",
+      "parsed_at": "2026-12-18T23:40:02.578829+05:30",
+      "covered": true,
+      "open": false,
+      "updates": []
+    }
+  ]
+}

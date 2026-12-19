@@ -5,8 +5,10 @@ import json
 import multiprocessing as mp
 import os
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -173,10 +175,75 @@ class DhanAuthTests(unittest.TestCase):
              patch.object(historical, "fetch_intraday", return_value={"errorCode": "DH-901", "errorMessage": SEED}) as fetch:
             with self.assertRaisesRegex(auth.AuthError, "after one retry"):
                 historical.authenticated_intraday(manager, "586795", before_fetch=lambda: paced.append(True))
-        issue.assert_called_once_with(SEED)
+        issue.assert_called_once()
+        self.assertEqual(issue.call_args.args, (SEED,))
         self.assertEqual([call.args[1] for call in fetch.call_args_list], [SEED, REPLACEMENT])
         self.assertEqual(paced, [True, True])
         self.assertEqual(manager.status()["state"], "unavailable")
+
+    def test_stop_during_historical_rejection_does_not_start_auth_retry(self):
+        manager = self.manager(SEED)
+        stopped = threading.Event()
+
+        def rejected(*args, **kwargs):
+            stopped.set()
+            return {"errorCode": "DH-901"}
+
+        with patch.object(historical, "fetch_intraday", side_effect=rejected) as fetch:
+            with self.assertRaises(auth.AuthCancelled):
+                historical.authenticated_intraday(manager, "586795", stopped=stopped)
+        fetch.assert_called_once()
+        self.transport.assert_not_called()
+        self.assertFalse(self.cache.exists())
+        self.assertEqual(manager.get().token, SEED)
+
+    def test_stop_before_issuance_boundary_leaves_cache_and_cooldown_alone(self):
+        manager = self.manager(SEED)
+        stopped = threading.Event()
+
+        def prepare(_):
+            stopped.set()
+            return "000123"
+
+        with patch.object(auth.pyotp.TOTP, "now", autospec=True, side_effect=prepare):
+            with self.assertRaises(auth.AuthCancelled):
+                manager.get(rejected=manager.get(), stopped=stopped)
+        self.transport.assert_not_called()
+        self.assertFalse(self.cache.exists())
+        self.assertEqual(manager.get().token, SEED)
+
+    def test_stopped_issuer_publishes_in_flight_result_for_a_concurrent_consumer(self):
+        manager = self.manager()
+        peer = self.manager()
+        stopped = threading.Event()
+        abandoned = threading.Event()
+        started = threading.Event()
+        finish = threading.Event()
+
+        def upstream(_):
+            started.set()
+            self.assertTrue(finish.wait(5))
+            return issued()
+
+        self.transport.side_effect = upstream
+        with patch.object(auth.pyotp.TOTP, "now", return_value="000123"), ThreadPoolExecutor(max_workers=3) as workers:
+            issuing = workers.submit(manager.get, stopped=stopped)
+            try:
+                self.assertTrue(started.wait(5))
+                waiting = workers.submit(peer.get, stopped=abandoned)
+                competing = workers.submit(peer.get)
+                stopped.set()
+                abandoned.set()
+                with self.assertRaises(auth.AuthCancelled):
+                    waiting.result(5)
+            finally:
+                finish.set()
+            with self.assertRaises(auth.AuthCancelled):
+                issuing.result(5)
+            self.assertEqual(competing.result(5).token, REPLACEMENT)
+        self.transport.assert_called_once()
+        self.assertEqual(peer.get().token, REPLACEMENT)
+        self.assertEqual(peer._state()["retry_at"], 0)
 
     def test_atomic_replace_failure_preserves_old_file_and_cleans_temporary_file(self):
         with auth.token_lock(self.directory):
@@ -203,7 +270,8 @@ class DhanAuthTests(unittest.TestCase):
             acl.verify_private(Path(destination))
             verified.append(destination)
 
-        def issue(_):
+        def issue(_, *, before_request, stopped):
+            before_request()
             acl.verify_private(self.directory, directory=True)
             acl.verify_private(self.cache)
             return REPLACEMENT, int(time.time()) + 3600
