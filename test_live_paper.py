@@ -640,6 +640,28 @@ class RestQuotePollTests(unittest.TestCase):
         self.assertNotIn(ROTATED_TOKEN, json.dumps(audit))
         self.assertNotIn(ROTATED_TOKEN.encode(), self.path.read_bytes())
 
+    def test_quote_auth_rotation_keeps_risk_position_and_rejects_an_old_trade(self):
+        for minute, price in enumerate((4, 0.8, 0.9, 1.1, 1.25)):
+            for second in ((1,) if minute == 4 else (1, 16, 31, 46)):
+                self.deliver(f"09:{minute:02}:{second:02}", price)
+        self.deliver("09:04:02", 1.3)
+        self.responses.put((401, {"status": "failure", "errorCode": "DH-901"}, "09:04:15", None))
+        self.deliver("09:04:14", 1.05, received="09:04:17")
+        self.deliver("09:04:18", 1.1)
+        rules = {"stop_loss": {"unit": "points", "value": "0.15"}, "take_profit": None}
+        with patch.object(self.auth, "_issue", return_value=(ROTATED_TOKEN, 253402300000)) as issue, \
+             patch.object(dhan_chart, "verified_tick_metadata", return_value=dhan_chart.tick_metadata("5.0000")):
+            audit = self.terminal(self.start_quote(intrabar_risk=rules))
+        issue.assert_called_once()
+        self.assert_quote_routes(21)
+        self.assertEqual(self.quote_tokens[-2:], [ROTATED_TOKEN, ROTATED_TOKEN])
+        trade, = audit["state"]["trades"]
+        self.assertEqual(trade["entry"]["generation"], 1)
+        self.assertEqual(trade["exit"]["generation"], 2)
+        self.assertEqual(trade["exit"]["trade_at"], instant("09:04:18").isoformat())
+        self.assertEqual(trade["exit_reason"], "stop_loss")
+        self.assertNotIn(ROTATED_TOKEN, json.dumps(audit))
+
     def test_stale_and_missing_trade_timestamps_cannot_refresh_freshness(self):
         self.deliver("09:00:01", 105)
         self.deliver("09:00:05", 211, received="09:00:30")

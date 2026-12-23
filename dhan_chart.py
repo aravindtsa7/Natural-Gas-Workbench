@@ -143,13 +143,13 @@ def contract_from_fields(values):
     return Contract(security_id, expiry, format(amount.normalize(), "f"), side)
 
 
-def active_contracts(today):
+def _active_contract_rows(today, extra_columns=()):
     try:
         raw = dhan.read_dhan(Request(dhan.MASTER_URL), 100_000_000,
                              "Dhan detailed instrument master", require_200=True)
         candidates, id_count = [], Counter()
         with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8-sig", newline="") as stream:
-            for row in dhan.csv_rows(stream, dhan.MASTER_COLUMNS, "Dhan detailed instrument master"):
+            for row in dhan.csv_rows(stream, dhan.MASTER_COLUMNS.union(extra_columns), "Dhan detailed instrument master"):
                 if (row["EXCH_ID"], row["SEGMENT"]) != ("MCX", "M"):
                     continue
                 id_count[row["SECURITY_ID"]] += 1
@@ -159,16 +159,39 @@ def active_contracts(today):
                 contract = contract_from_fields(dict(security_id=row["SECURITY_ID"],
                     expiry=row["SM_EXPIRY_DATE"], strike=row["STRIKE_PRICE"], side=row["OPTION_TYPE"]))
                 if iso_date(contract.expiry) >= today:
-                    candidates.append(contract)
+                    candidates.append((contract, {name: row[name] for name in extra_columns}))
     except dhan.DhanRequestError as exc:
         raise ChartError(str(exc), 502, outcome="request_failed", stop_batch=True) from None
     except dhan.SessionError as exc:
         raise ChartError(str(exc), 502) from None
     except (ValueError, InvalidOperation, csv.Error):
         raise ChartError("Dhan returned an invalid instrument master.", 502) from None
-    terms_count = Counter(c[1:] for c in candidates)
-    return sorted((c for c in candidates if id_count[c.security_id] == 1 and terms_count[c[1:]] == 1),
+    terms_count = Counter(contract[1:] for contract, _ in candidates)
+    return [(contract, row) for contract, row in candidates
+            if id_count[contract.security_id] == 1 and terms_count[contract[1:]] == 1]
+
+
+def active_contracts(today):
+    return sorted((contract for contract, _ in _active_contract_rows(today)),
                   key=lambda c: (c.expiry, Decimal(c.strike), c.side))
+
+
+def tick_metadata(raw_paise):
+    # The detailed master publishes this field in paise, e.g. 5.0000 for ₹0.05.
+    if not isinstance(raw_paise, str) or not re.fullmatch(r"[0-9]{1,9}(?:\.0{1,8})?", raw_paise):
+        raise ChartError("The exact contract's Dhan tick size must be a positive whole number of paise.")
+    paise = Decimal(raw_paise)
+    if paise <= 0:
+        raise ChartError("The exact contract's Dhan tick size must be positive.")
+    return {"source": dhan.MASTER_URL, "raw_paise": raw_paise,
+            "price_increment": format((paise / 100).normalize(), "f")}
+
+
+def verified_tick_metadata(contract, today):
+    for candidate, row in _active_contract_rows(today, ("TICK_SIZE",)):
+        if candidate == contract:
+            return tick_metadata(row["TICK_SIZE"])
+    raise ChartError("The Dhan master did not uniquely verify tick metadata for the exact active option.")
 
 
 def catalog():

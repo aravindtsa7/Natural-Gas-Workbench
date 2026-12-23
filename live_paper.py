@@ -16,6 +16,7 @@ import dhan_auth
 import dhan_chart
 import dhan_live_feed as wire
 import live_candles as candles
+import live_risk as risk
 import paper_replay as paper
 import research_backtest as daily
 import strategy_compare as compare
@@ -65,7 +66,7 @@ class Clock:
 
 
 def settings(request, now):
-    if set(request) - {"transport", "candle_source", "diagnostics"} != FIELDS or request["confirmed"] is not True:
+    if set(request) - {"transport", "candle_source", "diagnostics", "intrabar_risk"} != FIELDS or request["confirmed"] is not True:
         raise daily.BacktestError("Complete the setup and explicitly confirm the unvalidated paper start.")
     transport = request.get("transport", wire.WEBSOCKET)
     if transport not in (wire.WEBSOCKET, wire.REST_QUOTE):
@@ -109,6 +110,12 @@ def settings(request, now):
         plan["history_mode"] = "shadow"
         plan["history_signal_window_seconds"] = min(window, candles.HISTORY_MAX_SIGNAL_WINDOW_SECONDS)
         plan["history_poll_interval_seconds"] = candles.HISTORY_POLL_SECONDS
+    risk_config = risk.parse_config(request.get("intrabar_risk"))
+    if risk_config is not None:
+        if candle_source != candles.OBSERVED:
+            raise daily.BacktestError("Intrabar exits require observed-trade paper positions. Historical candles are shadow only.")
+        plan["intrabar_risk"] = {**risk.freeze(risk_config, dhan_chart.verified_tick_metadata(contract, now.date())),
+                                 "admission_policy": risk.ADMISSION_POLICY}
     return contract, plan
 
 
@@ -173,6 +180,9 @@ class Observations:
         self.history_missing = None
         self.connection_ticker = False
         self.last_latency = None
+        self.risk_exit = None
+        self.risk_clock_high = now
+        self.risk_cutoff_seen = None
         self.state = {"active": True, "feed": "Resolving exact contract", "clock": now.isoformat(), "last_trade": None,
                       "pending": None, "position": None, "trades": [], "risk_trigger": None, "connected": False,
                       "transport": {"connections": 0, "packet_types": {}, "first_ticker": None, "last_ticker": None,
@@ -182,6 +192,9 @@ class Observations:
         if self.history is not None:
             self.state["history"] = {"status": "Waiting for stabilized historical candles", "candles": 0,
                                      "latest": None, "latest_available_at": None, "invalidated_fill": False}
+        if "intrabar_risk" in plan:
+            self.state["intrabar"] = {"status": "waiting", "generation": 0, "ready_after": None,
+                                      "unresolved_reason": None, "cutoff_observed_at": None}
 
     def event(self, kind, reason, *, when=None, **fields):
         return paper.decision(kind, when.isoformat() if when is not None else self.state["clock"], reason, **fields)
@@ -192,11 +205,32 @@ class Observations:
         if self.coverage:
             self.coverage.record("reset")
         self.state["feed"] = feed
-        return paper.cancel_pending(self.state, reason) + [self.event("feed", reason)]
+        intrabar = self.state.get("intrabar")
+        fields = {}
+        if intrabar is not None:
+            if self.state["active"]:
+                intrabar["status"] = "suspended" if self.state["position"] else "waiting"
+            disconnected = not self.state["connected"]
+            if disconnected:
+                intrabar["ready_after"] = None
+            fields.update(risk_disconnected=disconnected, risk_terminal=not self.state["active"])
+        return paper.cancel_pending(self.state, reason) + [self.event("feed", reason, **fields)]
 
     def finish(self, feed, reason):
         self.state.update(active=False, connected=False)
+        risk.unresolved(self.state, reason)
         return self.coverage_events(dt.datetime.fromisoformat(self.state["clock"])) + self.reset(feed, reason)
+
+    def risk_epoch(self, boundary):
+        intrabar = self.state.get("intrabar")
+        if intrabar is None:
+            return []
+        intrabar["generation"] += 1
+        intrabar["ready_after"] = boundary.isoformat()
+        if self.state["position"] is not None and self.risk_cutoff_seen is None:
+            intrabar["status"] = "recovering"
+        return [self.event("risk_feed", "A new execution feed is available for fresh observations.",
+                           generation=intrabar["generation"], ready_after=intrabar["ready_after"])]
 
     def coverage_events(self, now):
         if not self.coverage:
@@ -215,6 +249,7 @@ class Observations:
         transport["connections"] += 1
         transport["last_pong"] = None
         events.extend(self.reset("Warming up", "WebSocket opened and exact ticker subscription sent. Waiting for matching fresh observations."))
+        events.extend(self.risk_epoch(now))
         events.append(self.event("subscription_sent", "Socket open and ticker subscription sent. A matching ticker is still required.",
                                  connection=transport["connections"], segment=wire.SEGMENT,
                                  security_id=self.plan["contract"]["security_id"], request_code=15))
@@ -254,16 +289,20 @@ class Observations:
                 break
             kind = {2: "ticker", 6: "previous_close", 7: "market_status"}[code]
             events.extend(self.packet(kind, tick, received))
-            events.extend(self.observe(tick, received) if tick is not None else self.check(received))
+            events.extend(self.observe(tick, received) if tick is not None else self.check(received, receipt=True))
         return events + self.sample_pong(latency, received)
 
-    def quote(self, tick, spread, received):
-        events = self.check(received)
+    def quote(self, tick, spread, received, *, requested_at=None):
+        if requested_at is not None and received < requested_at:
+            return self.risk_clock(received, received=requested_at)
+        events = self.check(received, receipt=True)
         if not self.state["active"]:
             return events
         if not self.state["connected"]:
             self.state["connected"] = True
             events.extend(self.reset("Warming up", "Exact REST quote received. Waiting for fresh trade observations."))
+            if "intrabar" in self.state and requested_at is not None:
+                events.extend(self.risk_epoch(requested_at))
         previous = self.execution.highest
         if tick is not None:
             events.extend(self.observe(tick, received))
@@ -280,16 +319,40 @@ class Observations:
             events.insert(0, self.event("quote_sample", "Received an exact-contract REST quote snapshot.", **evidence))
         return events
 
-    def check(self, now):
+    def risk_cutoff(self, now):
+        if "intrabar" not in self.state or now < self.cutoff or self.risk_cutoff_seen is not None:
+            return []
+        self.risk_cutoff_seen = now
+        self.state["intrabar"]["cutoff_observed_at"] = now.isoformat()
+        if self.state["position"] is not None:
+            self.state["intrabar"]["status"] = "suspended"
+        return [self.event("risk_cutoff_observed", "The cutoff is latched for intrabar execution.", when=now)]
+
+    def risk_clock(self, now, *, received=None):
+        if "intrabar" not in self.state or not self.state["active"]:
+            return []
+        events = self.risk_cutoff(received if received is not None and received > now else now)
+        previous = self.risk_clock_high
+        if received is not None:
+            previous = max(previous, received)
+        if now < previous:
+            events.append(self.event("risk_clock_rollback", "The processing clock moved backwards.",
+                                     when=now, previous_at=previous.isoformat()))
+            return events + self.finish("Clock unavailable", "Clock moved backwards during intrabar processing.")
+        self.risk_clock_high = now
+        return events
+
+    def check(self, now, *, receipt=False):
+        actions = self.risk_cutoff(now) if receipt and self.state["active"] else self.risk_clock(now)
         self.state["clock"] = now.isoformat()
         if not self.state["active"]:
-            return []
+            return actions
         if now < self.checked_at:
-            return self.finish("Clock unavailable", "Local IST clock moved backwards. Manual restart required.")
+            return actions + self.finish("Clock unavailable", "Local IST clock moved backwards. Manual restart required.")
         self.checked_at = now
         if now.date().isoformat() != self.plan["session"] or now.date().isoformat() > self.plan["contract"]["expiry"]:
-            return self.finish("Session ended", "The configured date ended or the exact contract expired.")
-        actions = self.coverage_events(now)
+            return actions + self.finish("Session ended", "The configured date ended or the exact contract expired.")
+        actions.extend(self.coverage_events(now))
         if now > self.cutoff + self.window or now >= self.end:
             return actions + self.finish("Cutoff passed", "The cutoff observation window ended. No exit price was fabricated.")
         actions.extend(self.history_deadline_events(now))
@@ -327,10 +390,18 @@ class Observations:
         if outcome == "no_signal":
             return [self.event("no_signal", "Completed observed bar did not qualify for an entry.")]
         evidence["observed_trigger_trade_at"] = tick.traded_at.isoformat()
-        return [self.arm_signal(evidence, minute, observed_at, minute + self.window, "Completed observed bar qualified.")]
+        events = []
+        if "intrabar" in self.state and self.decision_clock is not None:
+            decided = self.decision_clock()
+            events.extend(self.risk_clock(decided, received=observed_at))
+            if not self.state["active"]:
+                return events
+            observed_at = decided
+        return events + [self.arm_signal(evidence, minute, observed_at, minute + self.window,
+                                         "Completed observed bar qualified.", clock_checked="intrabar" in self.state)]
 
-    def arm_signal(self, evidence, minute, available_at, deadline, reason, *, shadow=False):
-        if self.decision_clock is not None:
+    def arm_signal(self, evidence, minute, available_at, deadline, reason, *, shadow=False, clock_checked=False):
+        if self.decision_clock is not None and not clock_checked:
             available_at = max(available_at, self.decision_clock())
         if available_at > deadline or available_at >= self.cutoff:
             return self.event("late_signal", "Signal became available after its entry deadline.", when=available_at,
@@ -448,7 +519,7 @@ class Observations:
         return actions + [self.arm_signal(evidence, next_minute, now, deadline,
                                           "Stabilized historical bar qualified for a shadow signal.", shadow=True)]
 
-    def fill(self, minute, tick, received, *, exit_fill=False):
+    def fill(self, minute, tick, received, *, exit_fill=False, sample=None):
         state, plan = self.state, self.plan
         price = tick.price
         observation = {"trade_at": tick.traded_at.isoformat(), "observed_at": received.isoformat(), "observed_price": str(price),
@@ -456,12 +527,24 @@ class Observations:
         if exit_fill:
             entry = state["position"]
             try:
-                costs = daily.trade_costs(Decimal(entry["entry"]["observed_price"]), price, plan["settings"])
+                if sample is None:
+                    costs = daily.trade_costs(Decimal(entry["entry"]["observed_price"]), price, plan["settings"])
+                    trade = {**entry, "exit": observation, **costs}
+                elif sample["normalized_price"] is None:
+                    return [self.event("risk_rejected", "The cutoff trade has no unambiguous grid price.",
+                                       exit_reason="cutoff", rejection="off_grid", observation=sample)
+                            ] + self.finish("Cutoff unresolved", "The cutoff trade has no unambiguous grid price.")
+                else:
+                    trade = risk.exit_trade(plan, entry, sample, "cutoff")
             except daily.BacktestError:
-                return self.finish("Cutoff unresolved", "Modeled slippage made the observed cutoff exit invalid.")
-            trade = {**entry, "exit": observation, **costs}
+                rejected = [] if sample is None else [self.event(
+                    "risk_rejected", "Slippage made the observed cutoff exit invalid.",
+                    exit_reason="cutoff", rejection="unmodelable_price", observation=sample)]
+                return rejected + self.finish("Cutoff unresolved", "Modeled slippage made the observed cutoff exit invalid.")
             state["trades"].append(trade)
             state["position"] = None
+            if sample is not None:
+                state["intrabar"]["status"] = "closed"
             events = [self.event("exit", "Modeled exit based on the timely observed cutoff trade.", trade=trade)]
             events.extend(paper.hit_limit(state, {"plan": plan}, trade["net_per_unit"], "realized"))
             return events + self.finish("Completed", "Configured cutoff finished the paper run.")
@@ -474,16 +557,73 @@ class Observations:
         if (received <= decided or tick.traded_at <= decided
                 or received > dt.datetime.fromisoformat(pending["deadline"])):
             return []
+        if sample is not None:
+            intrabar = state["intrabar"]
+            if self.risk_cutoff_seen is not None or not risk.current_trade(sample, intrabar["ready_after"], self.age, self.cutoff):
+                return []
         fee, slip = (Decimal(plan["settings"][k]) for k in ("round_trip_fee", "slippage_per_fill"))
         blocked = paper.hit_limit(state, {"plan": plan}, -(fee + 2 * slip), "entry_costs")
         if blocked:
             return blocked
+        levels = None
+        if sample is not None:
+            normalized = sample["normalized_price"]
+            try:
+                if normalized is None:
+                    raise daily.BacktestError("The entry observation has no unambiguous grid price.")
+                levels = risk.position_levels(plan["intrabar_risk"], normalized,
+                                              sample["evaluated_at"], sample["generation"])
+            except daily.BacktestError as exc:
+                return paper.cancel_pending(state, str(exc))
+            price, observation = Decimal(normalized), sample
         position = {"signal": pending["signal"], "entry": observation, "modeled_entry": str(daily.modeled_buy(price, slip))}
+        if levels is not None:
+            position["intrabar"] = levels
+            state["intrabar"]["status"] = "monitoring"
         state.update(position=position, pending=None)
         return [self.event("entry", "Modeled buy from a subsequent fresh trade observation.", position=position)]
 
+    def risk_sample(self, tick, received):
+        if "intrabar" not in self.state:
+            return None
+        evaluated = self.decision_clock() if self.decision_clock is not None else received
+        return {"trade_at": tick.traded_at.isoformat(), "observed_at": received.isoformat(),
+                "evaluated_at": evaluated.isoformat(), "clock_floor_at": max(self.risk_clock_high, received).isoformat(),
+                "observed_price": str(tick.price),
+                "normalized_price": risk.grid_price(tick.price, self.plan),
+                "security_id": tick.security_id, "segment": tick.segment, "basis": risk.VERSION,
+                "generation": self.state["intrabar"]["generation"]}
+
+    def consider_risk(self, sample):
+        if (sample is None or self.state["position"] is None or self.risk_exit is not None
+                or self.risk_cutoff_seen is not None):
+            return []
+        intrabar = self.state["intrabar"]
+        if sample["normalized_price"] is not None and risk.current_trade(sample, intrabar["ready_after"], self.age, self.cutoff):
+            intrabar["status"] = "monitoring"
+        reason = risk.exit_candidate(self.state["position"], sample, intrabar["ready_after"], self.age, self.cutoff)
+        if reason is None:
+            return []
+        try:
+            trade = risk.exit_trade(self.plan, self.state["position"], sample, reason)
+        except daily.BacktestError:
+            return [self.event("risk_rejected", "Slippage made the sampled risk exit invalid.",
+                               exit_reason=reason, rejection="unmodelable_price", observation=sample)]
+        self.risk_exit = trade
+        return []
+
+    def staged_risk_exit(self, trade, admitted):
+        state = deepcopy(self.state)
+        state.update(active=False, connected=False, position=None, feed="Completed", clock=admitted.isoformat())
+        state["intrabar"].update(status="closed", ready_after=None)
+        state["trades"].append(trade)
+        events = [self.event("exit", "Modeled intrabar exit from the sampled threshold crossing.", when=admitted,
+                             trade=trade, decision_at=trade["exit"]["evaluated_at"], admitted_at=admitted.isoformat())]
+        events.extend(paper.hit_limit(state, {"plan": self.plan}, trade["net_per_unit"], "realized"))
+        return state, events
+
     def observe(self, tick, received):
-        actions = self.check(received)
+        actions = self.check(received, receipt=True)
         if not self.state["active"]:
             return actions
         if tick.segment != wire.MCX or tick.security_id != self.plan["contract"]["security_id"]:
@@ -494,6 +634,11 @@ class Observations:
         outcome = self.execution.classify(tick, freshness)
         if self.coverage and received >= self.start:
             self.coverage.record(outcome, tick, freshness=freshness)
+        if outcome != "accepted" and "intrabar" in self.state and self.state["position"] is not None:
+            actions.append(self.event("risk_input_rejected", "This trade could not supply an intrabar exit.",
+                                      trade_at=traded_at.isoformat(), observed_at=received.isoformat(),
+                                      observed_price=str(tick.price), freshness=freshness, outcome=outcome,
+                                      generation=self.state["intrabar"]["generation"]))
         if outcome == "timestamp_rejected" and self.state["feed"] != "Timestamp rejected":
             return actions + self.reset("Timestamp rejected", "Out-of-order or ambiguous same-second trade. Warm-up reset.")
         if outcome in ("stale", "future", "cross_minute") and self.state["feed"] != "Stale data":
@@ -505,19 +650,32 @@ class Observations:
         self.state["last_trade"] = {"trade_at": traded_at.isoformat(), "observed_at": received.isoformat(), "price": str(tick.price)}
         timely = received <= minute + self.window
         previous = self.execution.minute
+        contiguous = previous is not None and minute - previous == daily.MINUTE and timely
+        exit_continuous = contiguous and self.execution.continuous
+        if previous != minute and not contiguous and previous is not None:
+            actions.extend(self.reset("Gap", "Missing minute or late boundary observation. Warm-up reset."))
+        sample = self.risk_sample(tick, received)
+        if sample is not None:
+            clock_events = self.risk_clock(dt.datetime.fromisoformat(sample["evaluated_at"]), received=received)
+            # A cutoff marker precedes the sample. A clock failure's terminal
+            # events follow it so the rejected sample still has provenance.
+            actions.extend(event for event in clock_events if event["kind"] == "risk_cutoff_observed")
+            actions.append(self.event("risk_observation", "An exact-contract trade passed freshness and ordering checks.",
+                                      observation=sample))
+            actions.extend(event for event in clock_events if event["kind"] != "risk_cutoff_observed")
+            if not self.state["active"]:
+                return actions
         if previous == minute:
             if self.history is None:
                 self.sampled.add(tick, received)
-            return actions + (self.fill(minute, tick, received) if timely else [])
-        contiguous = previous is not None and minute - previous == daily.MINUTE and timely
-        exit_continuous = contiguous and self.execution.continuous
-        if not contiguous and previous is not None:
-            actions.extend(self.reset("Gap", "Missing minute or late boundary observation. Warm-up reset."))
+            actions.extend(self.consider_risk(sample))
+            return actions + (self.fill(minute, tick, received, sample=sample) if timely else [])
         if minute >= self.cutoff:
             if self.state["position"] and exit_continuous and minute == self.cutoff:
-                return actions + self.fill(minute, tick, received, exit_fill=True)
+                return actions + self.fill(minute, tick, received, exit_fill=True, sample=sample)
             return actions + self.finish("Cutoff reached", "No defensible cutoff observation for an exit. New entries are blocked.")
         self.execution.minute, self.execution.continuous = minute, contiguous
+        actions.extend(self.consider_risk(sample))
         if self.history is not None:
             self.state["feed"] = "Current observations" if contiguous else "Warming up"
             if not contiguous:
@@ -571,6 +729,9 @@ class Dashboard:
                 checkpoint = json.loads(raw)
                 checkpoint.update(active=False, connected=False, feed="Interrupted", clock=self.clock.now().isoformat())
                 reason = "Application restarted. Pending actions canceled. A new run requires a manual start."
+                risk.unresolved(checkpoint, reason)
+                if "intrabar" in checkpoint:
+                    checkpoint["intrabar"]["ready_after"] = None
                 append(db, key, digest, checkpoint, paper.cancel_pending(checkpoint, reason) +
                        [paper.decision("interrupted", checkpoint["clock"], reason)])
 
@@ -585,6 +746,10 @@ class Dashboard:
         with self.lock:
             if self.worker is not None and self.worker.is_alive():
                 raise daily.BacktestError("Stop the current paper feed and wait for it to disconnect.", 409)
+            if "intrabar_risk" in plan:
+                now = self.clock.now()
+                if now.date().isoformat() != plan["session"] or now >= boundary(plan, plan["settings"]["cutoff"]):
+                    raise daily.BacktestError("Contract verification completed after the paper start window.")
             engine = Observations(plan, now, decision_clock=self.clock.now)
             definition, state = daily.encode(plan), daily.encode(engine.state)
             digest = daily.fingerprint(MODE, definition)
@@ -612,23 +777,99 @@ class Dashboard:
                 owner = db.execute("select owner,active from research_live_paper_runs where id=?", (self.key,)).fetchone()
                 if owner != (self.owner, 1):
                     self.engine.state.update(active=False, connected=False, feed="Interrupted", pending=None)
+                    risk.unresolved(self.engine.state, "The run no longer owns the saved checkpoint.")
                     self.stopped.set()
                     return
-                append(db, self.key, self.digest, self.engine.state, actions)
+                proposal = self.engine.risk_exit
+                self.engine.risk_exit = None
+                if proposal is not None:
+                    self.save_risk_exit(db, actions, proposal)
+                else:
+                    append(db, self.key, self.digest, self.engine.state, actions)
         except sqlite3.Error:
             # Discard speculative changes to signal, position or ledger if their journal did not commit.
             self.engine.state = json.loads(self.checkpoint)
             self.engine.state.update(active=False, connected=False, feed="Storage unavailable", pending=None)
+            risk.unresolved(self.engine.state, "Storage unavailable. The last committed position is retained.")
+            if self.engine.risk_cutoff_seen is not None:
+                self.engine.state["intrabar"]["cutoff_observed_at"] = self.engine.risk_cutoff_seen.isoformat()
             self.stopped.set()
             raise
         self.checkpoint = daily.encode(self.engine.state)
         if not self.engine.state["active"]:
             self.stopped.set()
 
-    def transition(self, action):
+    def save_risk_exit(self, db, actions, trade):
+        engine = self.engine
+        observed = trade["exit"]
+        if not engine.state["active"]:
+            event = engine.event("risk_rejected", "The run ended before the sampled crossing could commit.",
+                                 exit_reason=trade["exit_reason"], rejection="terminal_before_commit", observation=observed)
+            append(db, self.key, self.digest, engine.state, actions + [event])
+            return
+        attempted = self.clock.now()
+        events = engine.risk_clock(attempted)
+        checked = attempted
+        if engine.state["active"] and engine.risk_cutoff_seen is None:
+            staged, exit_events = engine.staged_risk_exit(trade, attempted)
+            db.execute("savepoint intrabar_exit")
+            append(db, self.key, self.digest, staged, actions + exit_events)
+            db.execute("pragma busy_timeout=0")
+            seq, previous = db.execute(
+                "select a.seq, coalesce(p.digest, ?) from research_live_paper_audit a "
+                "left join research_live_paper_audit p on p.run_id=a.run_id and p.seq=a.seq-1 "
+                "where a.run_id=? order by a.seq desc limit 1", (self.digest, self.key)
+            ).fetchone()
+            # This clock read authorizes the transaction after its preparatory
+            # writes. The final admission record and the exit commit together.
+            checked = self.clock.now()
+            events.extend(engine.risk_clock(checked))
+            if engine.state["active"] and engine.risk_cutoff_seen is None:
+                staged, exit_events = engine.staged_risk_exit(trade, checked)
+                record = daily.encode({"state": staged, "events": actions + exit_events})
+                db.execute("update research_live_paper_audit set record=?,digest=? where run_id=? and seq=?",
+                           (record, daily.fingerprint(previous, record), self.key, seq))
+                db.execute("update research_live_paper_runs set checkpoint=? where id=?",
+                           (daily.encode(staged), self.key))
+                commit_start = self.clock.monotonic()
+                db.commit()
+                engine.state = staged
+                self.stopped.set()
+                self.record_commit_completion(db, checked, commit_start)
+                return
+            db.execute("rollback to intrabar_exit")
+            db.execute("release intrabar_exit")
+        rejection = "clock_unavailable" if not engine.state["active"] else "cutoff_before_commit"
+        events.append(engine.event("risk_rejected", "The sampled crossing missed exit commit admission.",
+                                   exit_reason=trade["exit_reason"], rejection=rejection,
+                                   observation=observed, admission_attempted_at=attempted.isoformat(),
+                                   admission_checked_at=checked.isoformat()))
+        if engine.state["active"]:
+            events.extend(engine.check(checked))
+        append(db, self.key, self.digest, engine.state, actions + events)
+
+    def record_commit_completion(self, db, admitted, started):
+        elapsed = max(0, round((self.clock.monotonic() - started) * 1_000_000_000))
+        returned = self.clock.now()
+        event = self.engine.event("risk_commit_completion", "SQLite commit returned successfully.",
+                                  when=returned, admitted_at=admitted.isoformat(), commit_call_elapsed_ns=elapsed)
+        # The fill is already durable. A separate diagnostic write may fail
+        # without changing its outcome or claiming when SQLite wrote it.
+        try:
+            with db:
+                db.execute("begin immediate")
+                append(db, self.key, self.digest, self.engine.state, [event])
+        except sqlite3.Error:
+            pass
+
+    def transition(self, action, *, received=None):
         with self.lock:
             if not self.stopped.is_set():
-                self.save(action(self.engine, self.clock.now()))
+                now = self.clock.now()
+                events = self.engine.risk_clock(now, received=received)
+                if self.engine.state["active"]:
+                    events.extend(action(self.engine, now))
+                self.save(events)
 
     @staticmethod
     def change(engine, now, feed, reason, *, terminal=False):
@@ -664,6 +905,7 @@ class Dashboard:
                         security_id=contract.security_id, interval_seconds=wire.QUOTE_INTERVAL)])
         failures, retry_at = 0, 0.0
         rejected, auth_retried = None, False
+        risk_credentials = None
         while not self.stopped.is_set():
             self.transition(lambda e, now: e.check(now))
             if self.stopped.is_set():
@@ -676,6 +918,20 @@ class Dashboard:
             rejected = None
             if self.stopped.is_set():
                 return
+            requested = None
+            if "intrabar_risk" in self.engine.plan:
+                if risk_credentials is not None and risk_credentials != credentials:
+                    self.transition(lambda e, now: self.change(
+                        e, now, "Reconnecting", "Dhan access token rotated. Waiting for fresh observations."))
+                risk_credentials = credentials
+                def mark_request(engine, now):
+                    nonlocal requested
+                    requested = now
+                    return []
+
+                self.transition(mark_request)
+                if self.stopped.is_set():
+                    return
             try:
                 tick, spread = self.quote_feed.poll(contract, credentials.client_id, credentials.token, self.clock.monotonic)
             except wire.FeedError as failure:
@@ -700,7 +956,11 @@ class Dashboard:
             else:
                 self.auth.verified(credentials)
                 received = self.clock.now()
-                self.transition(lambda e, now: e.quote(tick, spread, received))
+                if requested is None:
+                    self.transition(lambda e, now: e.quote(tick, spread, received))
+                else:
+                    self.transition(lambda e, now: e.quote(tick, spread, received, requested_at=requested),
+                                    received=received)
                 failures = 0
                 auth_retried = False
 
@@ -749,8 +1009,10 @@ class Dashboard:
     def run(self, contract):
         try:
             rest = self.engine.plan.get("transport") == wire.REST_QUOTE
-            if not rest or self.engine.history is not None:
-                self.feed.resolve(contract, dt.date.fromisoformat(self.engine.plan["session"]))
+            risk_enabled = "intrabar_risk" in self.engine.plan
+            if not rest or self.engine.history is not None or risk_enabled:
+                if not risk_enabled:
+                    self.feed.resolve(contract, dt.date.fromisoformat(self.engine.plan["session"]))
                 self.transition(lambda e, now: e.check(now) + [e.event("contract_resolved", "Exact active option matched the official instrument master.")])
             if self.engine.history is not None and not self.stopped.is_set():
                 threading.Thread(target=self.run_history, args=(contract, self.engine, self.stopped), daemon=True).start()
@@ -794,7 +1056,8 @@ class Dashboard:
                                 self.auth.verified(credentials)
                                 auth_retried = False
                             self.transition(lambda e, now: [] if self.reconnect.is_set() else
-                                            e.receive_packets(packets, received, getattr(stream, "latency", None)))
+                                            e.receive_packets(packets, received, getattr(stream, "latency", None)),
+                                            received=received)
                 except wire.FeedError as failure:
                     if failure.auth_rejected:
                         if not auth_retried:
@@ -832,7 +1095,10 @@ class Dashboard:
                 e = self.engine
                 self.stopped.set()
                 e.state["clock"] = self.clock.now().isoformat()
-                self.save(e.finish("Stopped", "Manual Stop canceled pending entries. Any open simulated position remains unresolved."))
+                events = e.risk_clock(dt.datetime.fromisoformat(e.state["clock"]))
+                if e.state["active"]:
+                    events.extend(e.finish("Stopped", risk.MANUAL_STOP_REASON))
+                self.save(events)
                 worker = self.worker
         if worker is not None:
             worker.join(timeout=1.5)
@@ -885,21 +1151,39 @@ class Dashboard:
 
 
 def verify_audit(definition, digest, checkpoint, records):
+    try:
+        _verify_audit(definition, digest, checkpoint, records)
+    except daily.BacktestError as exc:
+        if exc.status == 409:
+            raise
+        raise daily.BacktestError("The saved live-paper audit contains invalid policy values.", 409) from None
+    except (AttributeError, KeyError, TypeError, ValueError, ArithmeticError):
+        raise daily.BacktestError("The saved live-paper audit contains invalid evidence.", 409) from None
+
+
+def _verify_audit(definition, digest, checkpoint, records):
     previous = digest
     position, trades = None, []
     if not records or digest != daily.fingerprint(MODE, definition):
         raise daily.BacktestError("The frozen live-paper plan or audit is unavailable.", 409)
     plan = json.loads(definition)
     execution = plan["settings"]
+    intrabar = risk.Audit(plan) if "intrabar_risk" in plan else None
+    price_key = "normalized_price" if intrabar is not None else "observed_price"
     for seq, (key, raw, stored) in enumerate(records, 1):
         if key != seq or daily.fingerprint(previous, raw) != stored:
             raise daily.BacktestError("The saved live-paper audit failed its hash check.", 409)
         previous = stored
         snapshot = json.loads(raw)
+        if intrabar is not None and intrabar.terminal_state is not None:
+            intrabar.completion(snapshot)
+            continue
         for event in snapshot["events"]:
+            if intrabar is not None:
+                intrabar.event(event, position)
             if event["kind"] == "entry":
                 entry = event["position"]
-                modeled = daily.modeled_buy(Decimal(entry["entry"]["observed_price"]), Decimal(execution["slippage_per_fill"]))
+                modeled = daily.modeled_buy(Decimal(entry["entry"][price_key]), Decimal(execution["slippage_per_fill"]))
                 if position is not None or trades or str(modeled) != entry["modeled_entry"]:
                     raise daily.BacktestError("The saved modeled entry differs from its observed price and costs.", 409)
                 position = entry
@@ -907,14 +1191,20 @@ def verify_audit(definition, digest, checkpoint, records):
                 trade = event["trade"]
                 if position is None:
                     raise daily.BacktestError("The saved modeled exit has no matching entry.", 409)
-                exit_price = Decimal(trade["exit"]["observed_price"])
-                costs = daily.trade_costs(Decimal(position["entry"]["observed_price"]), exit_price, execution)
-                if trade != {**position, "exit": trade["exit"], **costs}:
+                if intrabar is not None:
+                    expected = risk.exit_trade(plan, position, trade["exit"], trade["exit_reason"])
+                else:
+                    exit_price = Decimal(trade["exit"][price_key])
+                    costs = daily.trade_costs(Decimal(position["entry"][price_key]), exit_price, execution)
+                    expected = {**position, "exit": trade["exit"], **costs}
+                if trade != expected:
                     raise daily.BacktestError("The saved modeled exit or P&L differs from the frozen costs.", 409)
                 trades.append(trade)
                 position = None
         if snapshot["state"]["position"] != position or snapshot["state"]["trades"] != trades:
             raise daily.BacktestError("The saved position or ledger differs from the audit.", 409)
+        if intrabar is not None:
+            intrabar.checkpoint(snapshot["state"])
     if daily.encode(snapshot["state"]) != checkpoint:
         raise daily.BacktestError("The saved live-paper checkpoint differs from the audit.", 409)
 

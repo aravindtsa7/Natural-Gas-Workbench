@@ -54,7 +54,8 @@ async function main() {
   await settle();
   const click = act => handlers.click({target:{closest:() => ({dataset:{act}})}});
   const fill = obj => Object.entries(obj).forEach(([k,v]) => find('#'+k).value=v);
-  if (process.argv.includes('--live-auth')) {
+  if (process.argv.includes('--live-auth') || process.argv.includes('--live-risk')) {
+    const riskTest=process.argv.includes('--live-risk');
     await click('nav14');
     await Promise.all(requests);
     await settle();
@@ -64,14 +65,46 @@ async function main() {
     fill({lpId:'586795',lpExpiry:'2026-12-23',lpStrike:'375',lpSide:'CE',lpTransport:'websocket',
       lpStrategy:'close-breakout-v1',lpWindow:'2',lpOpeningStart:'',lpStart:'09:00',lpEnd:'09:08',lpCutoff:'09:06',lpFee:'0.10',
       lpSlippage:'0.05',lpLimit:'20',lpAge:'90',lpObservation:'5'});
+    assert.equal(find('#lpStopUnit').value,'off');
+    assert.equal(find('#lpTargetUnit').value,'off');
+    if(riskTest)fill({lpStopUnit:'points',lpStopValue:'0.15',lpTargetUnit:'percent',lpTargetValue:'15'});
     find('#lpConfirmed').checked=true;
     await click('liveStart');
     const start=researchRequests.find(({path})=>path==='/api/research-live-paper-start');
     assert.equal(start.body.confirmed,true);
     assert.ok(!Object.hasOwn(start.body,'token')&&!Object.hasOwn(start.body,'client_id'));
     assert.match(find('#lpDetail').innerHTML,/PAPER ONLY \/ UNVALIDATED STRATEGY/);
+    if(riskTest){
+      assert.deepEqual(start.body.intrabar_risk,{
+        stop_loss:{unit:'points',value:'0.15'},take_profit:{unit:'percent',value:'15'}
+      });
+      assert.match(find('#lpDetail').innerHTML,/Intrabar sampled trade grid v1/);
+      assert.match(find('#lpDetail').innerHTML,/Tick size ₹0.05/);
+      assert.match(find('#lpDetail').innerHTML,/0.15 points/);
+    }else assert.ok(!Object.hasOwn(start.body,'intrabar_risk'));
     await click('liveStop');
     assert.match(find('#message').textContent,/Paper feed stopped/);
+    if(riskTest){
+      const box={};
+      const run={id:1,events:[],plan:{intrabar_risk:{tick:{},...start.body.intrabar_risk},
+        strategy:{},settings:{},risk:{},policy:{}}};
+      const blank=()=>'';
+      const renderer=vm.createContext({page:14,live:{current:run},document:{querySelector:()=>box},
+        esc:x=>String(x??''),dhanLabel:blank,card:x=>x,table:blank,btn:blank,
+        validationParams:blank,validationCosts:blank});
+      const labels=script.slice(script.indexOf('const liveRiskName='),script.indexOf('function syncLiveRisk(){'));
+      vm.runInContext(labels+script.slice(script.indexOf('function showLive(){'),script.indexOf('function haltLivePoll(){')),renderer);
+      for(const [status,label] of [['monitoring','Monitoring'],['suspended','Suspended'],['recovering','Recovering'],
+                                    ['unresolved','Unresolved'],['closed','Closed']]){
+        run.state={active:!['closed','unresolved'].includes(status),trades:[],
+          position:status==='closed'?null:{entry:{},intrabar:{}},
+          intrabar:{status,unresolved_reason:status==='unresolved'?'Fixture unresolved':null}};
+        vm.runInContext('showLive()',renderer);
+        assert.match(box.innerHTML,new RegExp('Status '+label));
+        if(status==='suspended'||status==='recovering')assert.doesNotMatch(box.innerHTML,/Monitoring/);
+      }
+      return;
+    }
     fill({lpCandleSource:'dhan_historical',lpObservation:'20'});
     find('#lpConfirmed').checked=true;
     await click('liveStart');

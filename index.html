@@ -24,7 +24,7 @@ const paper={sessions:[],replays:[],current:null,selected:'',playing:false,timer
  draft:{Session:'',Strategy:'close-breakout-v1',Window:'3',OpeningStart:'',Cutoff:'',Fee:'',Slippage:'',Limit:'',Pace:'0'}};
 const live={runs:[],current:null,active:null,selected:'',available:null,provider:'',timer:null,busy:false,request:0,
  diagnostics:false,draft:{Id:'',Expiry:'',Strike:'',Side:'CE',Transport:'websocket',CandleSource:'observed',Strategy:'close-breakout-v1',Window:'3',OpeningStart:'',Start:'',End:'',Cutoff:'',
- Fee:'',Slippage:'',Limit:'',Age:'20',Observation:'5'}};
+ Fee:'',Slippage:'',Limit:'',Age:'20',Observation:'5',StopUnit:'off',StopValue:'',TargetUnit:'off',TargetValue:''}};
 const screen=document.querySelector('#screen'),msg=document.querySelector('#message');
 const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const money=p=>'₹'+(p/100).toFixed(2);
@@ -989,6 +989,20 @@ function showLiveStrategy(){
  document.querySelector('#lpWindow').min=live.draft.Strategy==='close-breakout-v1'?2:1;
  document.querySelector('#lpWindow').max=live.draft.Strategy==='close-breakout-v1'?60:1440;
 }
+const liveRiskLegs=[['Stop','Stop-loss'],['Target','Take-profit']];
+const liveRiskName={stop_loss:'Stop-loss',take_profit:'Take-profit',cutoff:'Cutoff'};
+const liveRiskStatus={waiting:'Waiting for entry',monitoring:'Monitoring',suspended:'Suspended',
+  recovering:'Recovering',unresolved:'Unresolved',closed:'Closed'};
+function syncLiveRisk(){
+ const shadow=live.draft.CandleSource==='dhan_historical';
+ for(const [key,label] of liveRiskLegs){
+   const unit=document.querySelector('#lp'+key+'Unit'),value=document.querySelector('#lp'+key+'Value');
+   unit.disabled=shadow;
+   value.disabled=shadow||unit.value==='off';
+   value.parentElement.hidden=value.disabled;
+   value.setAttribute?.('aria-label',label+' distance in '+(unit.value==='percent'?'percent':'premium points'));
+ }
+}
 function renderLive(){
  const decimal='inputmode="decimal"',time='type="time"',integer='type="number" min="1" step="1"';
  screen.innerHTML=top('Live-Data Paper','PAPER ONLY / UNVALIDATED STRATEGY · Research Validation remains INSUFFICIENT DATA.')+
@@ -1005,6 +1019,10 @@ function renderLive(){
      liveField('Cutoff (IST)','Cutoff',time)+liveField('Round-trip fee per price unit','Fee',decimal)+
      liveField('Slippage per fill','Slippage',decimal)+liveField('Session loss limit','Limit',decimal)+
      liveField('Max trade age (seconds)','Age',integer+' max="120"')+liveField('Observation window (seconds)','Observation',integer+' max="20"')+'</div>'+ 
+     '<fieldset><legend>Intrabar paper exits</legend><div class="row">'+liveRiskLegs.map(([key,label])=>
+       '<label>'+label+'<select id="lp'+key+'Unit">'+dhanOption('off','Off')+dhanOption('points','Fixed premium points')+
+         dhanOption('percent','Percentage of entry premium')+'</select></label>'+liveField(label+' distance',key+'Value',decimal)).join('')+
+     '</div></fieldset>'+
      '<p>Fill prices use fresh observed trades with an explicit time and basis. Historical shadow signals use the configured observation window up to five seconds after the candle closes.</p>'+
      '<label><span><input id="lpDiagnostics" type="checkbox"> Record candle coverage and publication diagnostics</span></label>'+
      '<label><span><input id="lpConfirmed" type="checkbox"> Start an unvalidated, paper-only simulation using the current market feed.</span></label>'+
@@ -1015,13 +1033,17 @@ function renderLive(){
  document.querySelector('#lpSide').value=live.draft.Side;
  const candleSource=document.querySelector('#lpCandleSource'),diagnostics=document.querySelector('#lpDiagnostics');
  candleSource.value=live.draft.CandleSource;
- candleSource.addEventListener('change',()=>{live.draft.CandleSource=candleSource.value;});
+ candleSource.addEventListener('change',()=>{live.draft.CandleSource=candleSource.value;syncLiveRisk();});
+ for(const [key] of liveRiskLegs){
+   document.querySelector('#lp'+key+'Unit').value=live.draft[key+'Unit'];
+   document.querySelector('#lp'+key+'Value').value=live.draft[key+'Value'];
+ }
  diagnostics.checked=live.diagnostics;
  diagnostics.addEventListener('change',()=>{live.diagnostics=diagnostics.checked;});
  const transport=document.querySelector('#lpTransport');
  transport.value=live.draft.Transport;
  transport.addEventListener('change',()=>{live.draft.Transport=transport.value;syncLive();});
- showLiveStrategy();syncLive();refreshDhanAuth();
+ showLiveStrategy();syncLiveRisk();syncLive();refreshDhanAuth();
 }
 function syncLive(){
  if(page!==14)return;
@@ -1043,6 +1065,7 @@ function showLive(){
  const box=document.querySelector('#lpDetail'),r=live.current;
  if(!r){box.innerHTML='';return;}
  const s=r.state,p=r.plan,trade=s.trades.at(-1),entry=s.position?.entry;
+ const intrabar=p.intrabar_risk,levels=(s.position??trade)?.intrabar,riskState=s.intrabar;
  const transport=s.transport;
  const candleSource=p.history_mode==='shadow'?'Dhan historical 1-minute (shadow only)':
    p.candle_source==='dhan_historical'?'Completed Dhan historical 1-minute':'Observed trade samples';
@@ -1052,7 +1075,7 @@ function showLive(){
    (transport?'<p>WebSocket connections '+esc(transport.connections)+' · Last ping/pong sample '+esc(transport.last_pong?.sampled_at??'none')+'</p>':'');
  const position=s.position?(s.active?'Simulated long':'Unresolved simulated long'):'Flat';
  const action=s.pending?(s.pending.shadow?'Shadow signal through ':'Waiting for a fresh observation by ')+s.pending.deadline:
-   s.position&&s.active?'Waiting for a defensible cutoff observation':'No pending action.';
+   s.position&&s.active?(intrabar?liveRiskStatus[riskState.status]:'Waiting for a defensible cutoff observation'):'No pending action.';
  const rows=r.events.map(e=>{
    let detail=e.reason;
    if(e.kind==='sampled_minute'){
@@ -1067,11 +1090,20 @@ function showLive(){
    }else if(e.kind==='historical_revision'){
      detail=e.candle+' · '+(e.material?'Material revision':'Volume-only revision');
    }else if(e.kind==='historical_missing')detail=e.candle+' · '+detail;
-   return [e.at,e.kind,detail,e.position?.entry.observed_price??e.trade?.exit.observed_price??e.net_per_unit];
+   else if(e.kind==='risk_rejected')detail=(liveRiskName[e.exit_reason]??e.exit_reason)+' · '+detail;
+   else if(e.kind==='risk_input_rejected')detail=e.trade_at+' · '+e.outcome.replaceAll('_',' ')+' · '+e.freshness.replaceAll('_',' ');
+   else if(e.kind==='exit'&&e.trade?.exit_reason)detail=liveRiskName[e.trade.exit_reason]+' · '+detail;
+   return [e.at,e.kind,detail,e.position?.entry.observed_price??e.trade?.exit.observed_price??e.observation?.observed_price??
+     e.observed_price??e.net_per_unit];
  });
- const fill=(o,label,price)=>[label,o.trade_at,o.observed_at,o.observed_price,price,o.basis];
- const fills=trade?[fill(trade.entry,'Modeled buy',trade.modeled_entry),fill(trade.exit,'Modeled sell',trade.modeled_exit)]:
+ const fill=(o,label,price)=>[label,o.trade_at,o.observed_at,o.observed_price,...(intrabar?[o.normalized_price]:[]),price,o.basis];
+ const fills=trade?[fill(trade.entry,'Modeled buy',trade.modeled_entry),
+   fill(trade.exit,trade.exit_reason?'Modeled sell · '+liveRiskName[trade.exit_reason]:'Modeled sell',trade.modeled_exit)]:
    (entry?[fill(entry,'Modeled buy',s.position.modeled_entry)]:[]);
+ const riskRows=intrabar?Object.entries(liveRiskName).slice(0,2).map(([key,label])=>{
+   const leg=intrabar[key];
+   return [label,leg?(leg.unit==='percent'?leg.value+'%':leg.value+' points'):'Off',levels?.[key]?.price??'—'];
+ }):[];
  box.innerHTML=card('<h2>PAPER ONLY / UNVALIDATED STRATEGY · #'+esc(r.id)+'</h2><p>'+esc(dhanLabel(p.contract))+
    ' · '+esc(p.session)+' · '+esc(p.transport_mode==='injected-test'?'Local test feed':p.source)+'</p><p>Feed status <strong>'+esc(s.feed)+'</strong> · Last market trade '+
    esc(s.last_trade?.trade_at??'none')+' · Received '+esc(s.last_trade?.observed_at??'none')+'</p><p><strong>'+esc(position)+'</strong> · '+esc(action)+'</p>'+
@@ -1082,12 +1114,17 @@ function showLive(){
    '<p>'+esc(p.strategy.name)+' · '+esc(validationParams(p.strategy))+' · Session '+esc(p.start)+'–'+esc(p.end)+' IST · Cutoff '+
    esc(p.settings.cutoff)+' IST</p><p>'+esc(validationCosts(p.settings))+' · Loss limit ₹'+esc(p.risk.loss_limit)+' per price unit</p>'+
    '<p>Max trade age '+esc(p.max_age)+' seconds · Observation window '+esc(p.observation_window)+' seconds</p>'+
+   (intrabar?'<p>Intrabar policy '+esc(intrabar.version)+' · Tick size ₹'+esc(intrabar.tick.price_increment)+
+     ' · Status '+esc(liveRiskStatus[riskState.status])+(levels?' · Entry premium ₹'+esc(levels.reference_price):'')+'</p>'+
+     table(['Intrabar exit','Configured distance','Effective trigger'],riskRows)+
+     (riskState.unresolved_reason?'<p class="warning">'+esc(riskState.unresolved_reason)+'</p>':''):'')+
    (p.history_signal_window_seconds!=null?'<p>Historical shadow signal deadline <strong>'+
      esc(p.history_signal_window_seconds)+' seconds after candle close</strong></p>':'')+
    (s.risk_trigger?'<p class="warning">'+esc(s.risk_trigger.reason)+'</p>':'')+
    (trade?table(['Gross per unit','Fee per unit','Slippage per unit','Net per unit'],
      [[trade.gross_per_unit,trade.round_trip_fee,trade.total_slippage,trade.net_per_unit]]):'<p>No closed simulated trade.</p>')+
-   (fills.length?table(['Action','Trade time (IST)','Observation (IST)','Observed price','Modeled fill','Basis'],fills):''))+
+   (fills.length?table(['Action','Trade time (IST)','Observation (IST)','Observed price',...(intrabar?['Grid price used']:[]),
+     'Modeled fill','Basis'],fills):''))+
    card('<h2>Recent decisions</h2>'+table(['IST time','Event','Reason','Price or net per unit'],rows)+
      (s.active?'':btn('Export Verified Audit','liveExport',false)))+
    card('<details><summary>Frozen fill policy and audit</summary><p>'+esc(Object.values(p.policy).join(' '))+'</p><p>'+esc(p.risk.rule)+
@@ -1125,7 +1162,10 @@ function liveRequest(){
  const d=live.draft;
  for(const key of Object.keys(d))d[key]=document.querySelector('#lp'+key).value.trim();
  const parameters=d.Strategy==='opening-range-v1'?{window:Number(d.Window),session_start:d.OpeningStart}:{lookback:Number(d.Window)};
- return {confirmed,transport:d.Transport,candle_source:d.CandleSource,diagnostics:document.querySelector('#lpDiagnostics').checked,
+ const riskLeg=key=>d[key+'Unit']==='off'?null:{unit:d[key+'Unit'],value:d[key+'Value']};
+ const stop_loss=riskLeg('Stop'),take_profit=riskLeg('Target');
+ const intrabar=d.CandleSource==='observed'&&(stop_loss||take_profit)?{intrabar_risk:{stop_loss,take_profit}}:{};
+ return {confirmed,transport:d.Transport,candle_source:d.CandleSource,diagnostics:document.querySelector('#lpDiagnostics').checked,...intrabar,
    security_id:d.Id,expiry:d.Expiry,strike:d.Strike,side:d.Side,
    strategy:{id:d.Strategy,parameters},start:d.Start,end:d.End,cutoff:d.Cutoff,round_trip_fee:d.Fee,slippage_per_fill:d.Slippage,
    loss_limit:d.Limit,max_age:Number(d.Age),observation_window:Number(d.Observation)};
@@ -1213,6 +1253,7 @@ document.addEventListener('input',e=>{if(e.target.id==='dailyFilter')document.qu
  if(e.target.id.startsWith('lp')&&Object.hasOwn(live.draft,liveKey)){
    live.draft[liveKey]=e.target.value;
    if(liveKey==='Strategy')showLiveStrategy();
+   if(liveKey==='StopUnit'||liveKey==='TargetUnit')syncLiveRisk();
  }
  if(e.target.id.startsWith('use-')){
    const id=e.target.id.slice(4);
