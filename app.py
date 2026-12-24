@@ -1,10 +1,11 @@
 """Local Natural Gas Workbench with read-only Dhan market-data charts."""
-import argparse, datetime as dt, hashlib, json, math, pathlib, sqlite3, threading
+import argparse, datetime as dt, hashlib, json, math, os, pathlib, sqlite3, threading
 from contextlib import closing
 from decimal import Decimal, ROUND_HALF_UP
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 from concurrent.futures import ThreadPoolExecutor
+import acceptance_db as acceptance_storage
 import mcx_daily
 import dhan_auth
 import dhan_chart
@@ -15,6 +16,7 @@ import strategy_compare
 import research_validation
 import paper_replay
 import live_paper
+import live_history_paper
 
 VERSION = "Range Breakout demo-v1"
 SYMBOLS = ("NOV FUT","NOV 330 CE","NOV 330 PE","OCT FUT","OCT 330 CE","OCT 330 PE")
@@ -44,9 +46,12 @@ def calculate(bars, config):
     return {"trades":trades,"net":sum(t["net"] for t in trades),"skipped_sessions":gaps,"unit":"paise per unit"}
 
 class Store:
-    def __init__(self,path):
+    def __init__(self,path,*,acceptance=None):
         self.path=path
+        self.acceptance=acceptance
         with closing(self.db()) as c:
+            if acceptance is None and c.execute("pragma application_id").fetchone() == (acceptance_storage.APPLICATION_ID,):
+                raise acceptance_storage.IsolationError("Open this database only with its dedicated acceptance server.")
             c.executescript("""
             create table if not exists candle(symbol text, ts text, o integer, h integer, l integer, c integer, primary key(symbol,ts));
             create table if not exists imports(id integer primary key, detail text not null);
@@ -61,7 +66,10 @@ class Store:
             research_validation.init(c)
             paper_replay.init(c)
             live_paper.init(c)
-    def db(self): return sqlite3.connect(self.path,timeout=10)
+    def db(self):
+        if self.acceptance is not None:
+            return self.acceptance.connect()
+        return sqlite3.connect(self.path,timeout=10)
     def load(self,a,b,kind="Both"):
         if kind not in ("Both","Futures","Options"): raise ValueError("Unknown dataset type.")
         insert=[]; unavailable=[]
@@ -117,12 +125,25 @@ class Store:
                 "runs":[{"id":i,"settings":json.loads(s),"fingerprint":f,"result":json.loads(r)} for i,s,f,r in
                     c.execute("select id,settings,fingerprint,result from runs order by id desc limit 100")]}
 
-def server(db,port,*,live_feed=None,live_clock=None,auth=None):
-    store=Store(db); lock=threading.Lock(); pool=ThreadPoolExecutor(max_workers=1); active=[]
+def server(db,port,*,live_feed=None,live_clock=None,auth=None,acceptance_db=None,experimental_historical_paper=False):
+    acceptance=None
+    if acceptance_db is not None:
+        if db is not None or experimental_historical_paper is not True:
+            raise ValueError("Experimental acceptance requires its own database and an enabled server flag.")
+        acceptance=acceptance_storage.AcceptanceDatabase(acceptance_db)
+        db=acceptance.path
+    try:
+        store=Store(db,acceptance=acceptance)
+        dhan_pacer=dhan_chart.FetchPacer()
+        auth=auth if auth is not None else dhan_auth.DhanAuth.from_env()
+        live_dashboard=live_paper.Dashboard(store,live_feed,live_clock,auth=auth,history_pacer=dhan_pacer,
+                                          experimental=acceptance is not None)
+    except BaseException:
+        if acceptance is not None:
+            acceptance.close()
+        raise
+    lock=threading.Lock(); pool=ThreadPoolExecutor(max_workers=1); active=[]
     dhan_lock=threading.Lock()
-    dhan_pacer=dhan_chart.FetchPacer()
-    auth=auth if auth is not None else dhan_auth.DhanAuth.from_env()
-    live_dashboard=live_paper.Dashboard(store,live_feed,live_clock,auth=auth,history_pacer=dhan_pacer)
     from http.server import BaseHTTPRequestHandler
     class Handler(BaseHTTPRequestHandler):
         def output(self,x,code=200,*,no_store=False):
@@ -208,6 +229,8 @@ def server(db,port,*,live_feed=None,live_clock=None,auth=None):
             except (TypeError,KeyError):
                 if research:return respond({"error":"Could not read the research snapshot or report."},409)
                 raise
+            except acceptance_storage.IsolationError as exc:
+                return respond({"error":str(exc)},503)
             except (sqlite3.Error,ArithmeticError):
                 return respond({"error":"Could not complete the research backtest." if research else "Could not complete the Dhan chart snapshot."},500)
         def do_GET(self):
@@ -216,8 +239,16 @@ def server(db,port,*,live_feed=None,live_clock=None,auth=None):
                 self.send_response(200);self.send_header("Content-Type","text/html; charset=utf-8")
                 self.send_header("Cache-Control","no-store")
                 self.send_header("Content-Length",str(len(page)));self.end_headers();self.wfile.write(page)
-            elif self.path=="/api/daily-state":self.output(mcx_daily.state(store))
-            elif self.path=="/api/state":
+            elif self.path in ("/api/daily-state","/api/state"):
+                try:
+                    self.read_state()
+                except acceptance_storage.IsolationError as exc:
+                    self.output({"error":str(exc)},503,no_store=True)
+            else:self.output({"error":"Not found."},404)
+        def read_state(self):
+            if self.path=="/api/daily-state":
+                self.output(mcx_daily.state(store))
+            else:
                 state=store.state()
                 with lock:
                     if active:
@@ -227,7 +258,6 @@ def server(db,port,*,live_feed=None,live_clock=None,auth=None):
                             except ValueError as e:state["job"]={"status":"Failed","error":str(e)}
                             except Exception:state["job"]={"status":"Failed","error":"Backtest could not finish."}
                 self.output(state)
-            else:self.output({"error":"Not found."},404)
         def do_POST(self):
             if self.path.startswith(("/api/dhan-","/api/research-")):return self.snapshot_post()
             if self.headers.get("Host") not in (f"127.0.0.1:{self.server.server_port}",f"localhost:{self.server.server_port}"):
@@ -254,15 +284,38 @@ def server(db,port,*,live_feed=None,live_clock=None,auth=None):
                 return self.output({"error":"Not found."},404)
             except ValueError as e: self.output({"error":str(e)},400)
             except (KeyError,TypeError,ArithmeticError): self.output({"error":"Invalid input or missing data. Check dates, contract, lookback and fees."},400)
+            except acceptance_storage.IsolationError as exc: self.output({"error":str(exc)},503,no_store=True)
     class LocalServer(ThreadingHTTPServer):
         def server_close(self):
             try:
                 live_dashboard.shutdown()
+            except acceptance_storage.IsolationError:
+                pass
             finally:
+                if acceptance is not None:
+                    pool.shutdown(wait=True,cancel_futures=True)
+                    acceptance.close()
                 super().server_close()
-    return LocalServer(("127.0.0.1",port),Handler)
+    try:
+        return LocalServer(("127.0.0.1",port),Handler)
+    except OSError:
+        if acceptance is not None:
+            acceptance.close()
+        pool.shutdown(wait=False)
+        raise
 if __name__=="__main__":
-    p=argparse.ArgumentParser();p.add_argument("--port",type=int,default=8502);p.add_argument("--db",default="research-demo.sqlite")
+    p=argparse.ArgumentParser();p.add_argument("--port",type=int,default=8502)
+    databases=p.add_mutually_exclusive_group()
+    databases.add_argument("--db")
+    databases.add_argument("--historical-paper-acceptance-db")
     a=p.parse_args()
-    with server(a.db,a.port) as s:
-        print(f"Open http://127.0.0.1:{s.server_port}",flush=True);s.serve_forever()
+    acceptance=a.historical_paper_acceptance_db
+    enabled=os.environ.get(live_history_paper.FLAG)=="1"
+    if acceptance is not None and not enabled:
+        p.error(f"Set {live_history_paper.FLAG}=1 to use a historical-paper acceptance database.")
+    db=None if acceptance is not None else a.db if a.db is not None else "research-demo.sqlite"
+    try:
+        with server(db,a.port,acceptance_db=acceptance,experimental_historical_paper=enabled) as s:
+            print(f"Open http://127.0.0.1:{s.server_port}",flush=True);s.serve_forever()
+    except acceptance_storage.IsolationError as exc:
+        p.error(str(exc))

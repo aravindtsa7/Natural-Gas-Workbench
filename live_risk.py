@@ -126,8 +126,8 @@ def exit_candidate(position, sample, boundary, age, cutoff):
 
 
 def exit_trade(plan, position, sample, reason):
-    costs = daily.trade_costs(Decimal(position["entry"]["normalized_price"]),
-                             Decimal(sample["normalized_price"]), plan["settings"])
+    key = "normalized_price" if "intrabar_risk" in plan else "observed_price"
+    costs = daily.trade_costs(Decimal(position["entry"][key]), Decimal(sample[key]), plan["settings"])
     return {**position, "exit": sample, **costs, "exit_reason": reason}
 
 
@@ -144,16 +144,19 @@ def require(condition):
 class Audit:
     """Reconstruct execution gates from journal inputs, without a live engine."""
 
+    observation_basis = VERSION
+
+    def validate_plan(self, plan):
+        require(plan.get("candle_source") == "observed" and isinstance(plan.get("intrabar_risk"), dict))
+
     def __init__(self, plan):
-        rule = plan["intrabar_risk"]
-        config = parse_config({name: rule[name] for name in LEGS})
-        require(config is not None)
-        expected = freeze(config, rule["tick"])
-        self.transactional = "admission_policy" in rule
-        if self.transactional:
-            expected["admission_policy"] = ADMISSION_POLICY
-        require(expected == rule)
-        require(plan.get("candle_source") == "observed")
+        self.validate_plan(plan)
+        rule = plan.get("intrabar_risk")
+        self.risk_enabled = rule is not None
+        self.transactional = self.validate_risk(rule) if self.risk_enabled else True
+        self.price_key = "normalized_price" if self.risk_enabled else "observed_price"
+        if self.risk_enabled:
+            self.observation_basis = VERSION
         self.plan = plan
         self.start = dt.datetime.fromisoformat(f"{plan['session']}T{plan['start']}:00+05:30")
         self.cutoff = dt.datetime.fromisoformat(f"{plan['session']}T{plan['settings']['cutoff']}:00+05:30")
@@ -182,6 +185,17 @@ class Audit:
         self.before_clock_failure = False
         self.admitted_at = None
         self.completion_recorded = False
+        self.signal_window = self.window
+
+    def validate_risk(self, rule):
+        config = parse_config({name: rule[name] for name in LEGS})
+        require(config is not None)
+        expected = freeze(config, rule["tick"])
+        transactional = "admission_policy" in rule
+        if transactional:
+            expected["admission_policy"] = ADMISSION_POLICY
+        require(expected == rule)
+        return transactional
 
     def observe(self, event, position):
         require(self.rejection is None)
@@ -191,12 +205,14 @@ class Audit:
         minute = traded.replace(second=0, microsecond=0)
         require(event["at"] == sample["observed_at"] and sample["generation"] == self.generation
                 and sample["security_id"] == self.plan["contract"]["security_id"]
-                and sample["segment"] == wire.MCX and sample["basis"] == VERSION)
+                and sample["segment"] == wire.MCX and sample["basis"] == self.observation_basis)
         require(self.start <= traded <= received < self.end and received <= self.cutoff + self.window
                 and minute == received.replace(second=0, microsecond=0) and received - traded <= self.age
                 and (self.highest is None or self.highest < traded))
         raw = Decimal(sample["observed_price"])
-        require(raw.is_finite() and 0 < raw < MAX_PRICE and grid_price(raw, self.plan) == sample["normalized_price"])
+        require(raw.is_finite() and 0 < raw < MAX_PRICE)
+        if self.risk_enabled:
+            require(grid_price(raw, self.plan) == sample["normalized_price"])
         if self.highest is not None and received - self.highest > self.age:
             self.minute, self.continuous = None, False
         self.highest, self.sample = traded, sample
@@ -220,14 +236,15 @@ class Audit:
                 self.minute, self.continuous = minute, adjacent
             reason = None
             if position and self.proposal is None and self.cutoff_observed_at is None:
-                if sample["normalized_price"] is not None and current_trade(
+                if sample[self.price_key] is not None and current_trade(
                         sample, self.ready_after, self.age, self.cutoff):
                     self.monitoring = True
                     self.recovering = False
-                reason = exit_candidate(position, sample, self.ready_after, self.age, self.cutoff)
+                if self.risk_enabled:
+                    reason = exit_candidate(position, sample, self.ready_after, self.age, self.cutoff)
         if reason is None:
             return
-        if sample["normalized_price"] is None:
+        if sample[self.price_key] is None:
             self.rejection = (sample, reason, "off_grid")
             return
         try:
@@ -239,24 +256,31 @@ class Audit:
         position = event["position"]
         sample, signal = position["entry"], position["signal"]
         require(self.sample == sample and self.signal == signal and self.signal_committed
-                and sample["normalized_price"] is not None
+                and sample[self.price_key] is not None
                 and self.cutoff_observed_at is None and not self.require_terminal
                 and current_trade(sample, self.ready_after, self.age, self.cutoff))
+        activated_at = self.entry_timing(event, sample, signal)
+        require(self.loss_gate is None)
+        fee, slip = (Decimal(self.plan["settings"][key]) for key in ("round_trip_fee", "slippage_per_fill"))
+        require(fee + 2 * slip < Decimal(self.plan["risk"]["loss_limit"]))
+        if self.risk_enabled:
+            require(position["intrabar"] == position_levels(self.plan["intrabar_risk"], sample["normalized_price"],
+                                                            activated_at, self.generation))
+        else:
+            require("intrabar" not in position)
+        self.monitoring = True
+        self.recovering = False
+        self.signal = None
+
+    def entry_timing(self, event, sample, signal):
         decided, minute, trigger = map(dt.datetime.fromisoformat, (
             signal["decided_at"], signal["signal_completed"], signal["observed_trigger_trade_at"]))
         traded, received, evaluated = map(dt.datetime.fromisoformat, (
             sample["trade_at"], sample["observed_at"], sample["evaluated_at"]))
         require(minute <= decided < traded <= received <= minute + self.window
                 and received <= evaluated and (self.transactional or evaluated <= minute + self.window)
-                and trigger < traded and traded.replace(second=0, microsecond=0) == minute
-                and self.loss_gate is None)
-        fee, slip = (Decimal(self.plan["settings"][key]) for key in ("round_trip_fee", "slippage_per_fill"))
-        require(fee + 2 * slip < Decimal(self.plan["risk"]["loss_limit"]))
-        require(position["intrabar"] == position_levels(self.plan["intrabar_risk"], sample["normalized_price"],
-                                                        sample["evaluated_at"], self.generation))
-        self.monitoring = True
-        self.recovering = False
-        self.signal = None
+                and trigger < traded and traded.replace(second=0, microsecond=0) == minute)
+        return sample["evaluated_at"]
 
     def exit(self, event):
         trade = event["trade"]
@@ -410,7 +434,7 @@ class Audit:
         require(self.signal == (pending["signal"] if pending else None))
         if pending:
             minute = dt.datetime.fromisoformat(self.signal["signal_completed"])
-            require(pending["minute"] == minute.isoformat() and pending["deadline"] == (minute + self.window).isoformat())
+            require(pending["minute"] == minute.isoformat() and pending["deadline"] == (minute + self.signal_window).isoformat())
         self.signal_committed = self.signal is not None
         intrabar = state["intrabar"]
         require(intrabar["generation"] == self.generation and intrabar["ready_after"] == self.ready_after)

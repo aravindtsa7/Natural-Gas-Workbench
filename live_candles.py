@@ -56,6 +56,9 @@ class HistoricalVersion:
     state: str
     stabilized_at: dt.datetime | None = None
     confirmation_started: bool = True
+    first_response: int | None = None
+    confirmations: tuple[int, int] | None = None
+    row_response: int | None = None
 
 
 @dataclass(frozen=True)
@@ -76,7 +79,7 @@ class HistoricalCandles:
         self.evaluation_minute = None
         self.evaluations = set()
 
-    def ingest(self, batch, available_at, start, cutoff):
+    def ingest(self, batch, available_at, start, cutoff, *, response_id=None):
         requested = batch.requested_at
         if requested > available_at or (self.last_request is not None
                 and (requested <= self.last_request or requested < self.last_response)):
@@ -89,16 +92,20 @@ class HistoricalCandles:
             candle = closed.get(minute)
             version = self.versions.get(minute)
             if version is None:
-                self.versions[minute] = HistoricalVersion(candle, available_at, "provisional")
+                self.versions[minute] = HistoricalVersion(candle, available_at, "provisional",
+                                                          first_response=response_id, row_response=response_id)
                 changes.append(HistoricalChange(minute, "first_visible", None, candle))
                 continue
             previous = version.candle
             if previous != candle:
                 version.candle = candle
+                version.row_response = response_id
                 if (previous is None or candle is None or previous.prices != candle.prices
                         or traded(previous) != traded(candle)):
                     version.state, version.stabilized_at = "revised", None
                     version.confirmation_started = candle is not None
+                    version.first_response = response_id if candle is not None else None
+                    version.confirmations = None
                     changes.append(HistoricalChange(minute, "material_revision", previous, candle))
                     continue
                 # Strategies consume only OHLC. Volume changes are immaterial
@@ -107,7 +114,11 @@ class HistoricalCandles:
             if candle is not None and version.stabilized_at is None:
                 if version.confirmation_started:
                     version.state, version.stabilized_at = "stabilized", available_at
+                    if response_id is not None:
+                        version.confirmations = (version.first_response, response_id)
                     changes.append(HistoricalChange(minute, "stabilized", previous, candle))
+                else:
+                    version.first_response = response_id
                 version.confirmation_started = True
         return changes
 
@@ -115,6 +126,7 @@ class HistoricalCandles:
         for version in self.versions.values():
             if version.stabilized_at is None:
                 version.confirmation_started = False
+                version.first_response = None
 
     def stable_trade(self, minute):
         version = self.versions.get(minute)

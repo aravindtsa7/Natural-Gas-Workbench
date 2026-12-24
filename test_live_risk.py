@@ -36,13 +36,13 @@ def risk_request(stop=STOP, target=TARGET, **fields):
 
 
 class PaperRun:
-    def __init__(self, directory, transport, request):
-        self.store = Store(directory)
+    def __init__(self, directory, transport, request, *, experimental=False, acceptance=None):
+        self.store = Store(directory, acceptance=acceptance)
         self.clock = FakeClock()
         self.transport = transport
         self.feed = FakeMarket(self.clock).feed
         self.auth = SimpleNamespace(configured=True)
-        self.dashboard = live.Dashboard(self.store, self.feed, self.clock, auth=self.auth)
+        self.dashboard = live.Dashboard(self.store, self.feed, self.clock, auth=self.auth, experimental=experimental)
         with patch.object(self.dashboard, "run"), patch.object(dhan_chart, "verified_tick_metadata", return_value=TICK):
             self.key = self.dashboard.start({**request, "transport": transport})["id"]
             self.dashboard.worker.join()

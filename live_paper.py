@@ -12,10 +12,12 @@ from contextlib import closing
 from copy import deepcopy
 from decimal import Decimal
 
+from acceptance_db import AcceptanceDatabase, IsolationError
 import dhan_auth
 import dhan_chart
 import dhan_live_feed as wire
 import live_candles as candles
+import live_history_paper as experiment
 import live_risk as risk
 import paper_replay as paper
 import research_backtest as daily
@@ -65,16 +67,25 @@ class Clock:
         return time.monotonic()
 
 
-def settings(request, now):
-    if set(request) - {"transport", "candle_source", "diagnostics", "intrabar_risk"} != FIELDS or request["confirmed"] is not True:
+def settings(request, now, *, experimental=False):
+    candle_source = request.get("candle_source", candles.OBSERVED)
+    history_exec = candle_source == experiment.SOURCE
+    options = {"transport", "candle_source", "diagnostics", "intrabar_risk"}
+    if history_exec:
+        options.add("experimental_confirmed")
+    if set(request) - options != FIELDS or request["confirmed"] is not True:
         raise daily.BacktestError("Complete the setup and explicitly confirm the unvalidated paper start.")
     transport = request.get("transport", wire.WEBSOCKET)
     if transport not in (wire.WEBSOCKET, wire.REST_QUOTE):
         raise daily.BacktestError("Select WebSocket or REST Quote Poll.")
-    candle_source = request.get("candle_source", candles.OBSERVED)
     diagnostics = request.get("diagnostics", False)
-    if candle_source not in (candles.OBSERVED, candles.HISTORICAL) or type(diagnostics) is not bool:
+    if candle_source not in (candles.OBSERVED, candles.HISTORICAL, experiment.SOURCE) or type(diagnostics) is not bool:
         raise daily.BacktestError("Select a strategy candle source and a valid diagnostics setting.")
+    if history_exec:
+        if not experimental:
+            raise daily.BacktestError("Experimental historical paper execution is disabled on this server.", 403)
+        if transport != wire.WEBSOCKET or request.get("experimental_confirmed") is not True:
+            raise daily.BacktestError("Confirm experimental historical paper execution explicitly and select WebSocket.")
     contract = dhan_chart.contract_from_fields(request)
     if contract.expiry < now.date().isoformat() or int(contract.security_id) > 0xffffffff:
         raise daily.BacktestError("Choose a currently active MCX option with a valid ticker security ID.")
@@ -100,7 +111,7 @@ def settings(request, now):
     if transport == wire.REST_QUOTE:
         plan.update(transport=transport, source="Dhan v2 MCX REST Quote Poll", policy=QUOTE_POLICY,
                     poll_interval_seconds=wire.QUOTE_INTERVAL)
-    if candle_source == candles.HISTORICAL:
+    if candle_source in (candles.HISTORICAL, experiment.SOURCE):
         plan["policy"] = {**plan["policy"],
                           "bars": "Consecutive Dhan traded minutes after two consistent post-close reads. "
                                   "Missing or revised minutes break the window until eligible and stabilized.",
@@ -110,9 +121,13 @@ def settings(request, now):
         plan["history_mode"] = "shadow"
         plan["history_signal_window_seconds"] = min(window, candles.HISTORY_MAX_SIGNAL_WINDOW_SECONDS)
         plan["history_poll_interval_seconds"] = candles.HISTORY_POLL_SECONDS
+    if history_exec:
+        plan.update(history_mode=experiment.MODE, historical_paper_policy=experiment.POLICY)
+        plan["policy"].update(version=experiment.RAW_BASIS,
+                              entry="Trade on subsequent WebSocket observations after committed historical signals.")
     risk_config = risk.parse_config(request.get("intrabar_risk"))
     if risk_config is not None:
-        if candle_source != candles.OBSERVED:
+        if candle_source == candles.HISTORICAL:
             raise daily.BacktestError("Intrabar exits require observed-trade paper positions. Historical candles are shadow only.")
         plan["intrabar_risk"] = {**risk.freeze(risk_config, dhan_chart.verified_tick_metadata(contract, now.date())),
                                  "admission_policy": risk.ADMISSION_POLICY}
@@ -173,8 +188,12 @@ class Observations:
         self.started_at = now
         self.checked_at = now
         self.sampled = candles.SampledCandles()
-        self.history = candles.HistoricalCandles() if plan.get("candle_source") == candles.HISTORICAL else None
+        self.history_execution = plan.get("history_mode") == experiment.MODE
+        self.history = candles.HistoricalCandles() if self.history_execution or plan.get("candle_source") == candles.HISTORICAL else None
         self.history_window = dt.timedelta(seconds=plan["history_signal_window_seconds"]) if self.history else None
+        self.history_reference = None
+        self.history_response_id = self.observation_id = 0
+        self.history_rejection = None
         self.coverage = (candles.Coverage(self.start, now)
                          if plan.get("diagnostics") and plan.get("transport") != wire.REST_QUOTE else None)
         self.history_missing = None
@@ -192,19 +211,22 @@ class Observations:
         if self.history is not None:
             self.state["history"] = {"status": "Waiting for stabilized historical candles", "candles": 0,
                                      "latest": None, "latest_available_at": None, "invalidated_fill": False}
-        if "intrabar_risk" in plan:
+            if self.history_execution:
+                self.state["history"].update(revised_inputs=[], signal_commit=None)
+        if self.history_execution or "intrabar_risk" in plan:
             self.state["intrabar"] = {"status": "waiting", "generation": 0, "ready_after": None,
                                       "unresolved_reason": None, "cutoff_observed_at": None}
 
     def event(self, kind, reason, *, when=None, **fields):
         return paper.decision(kind, when.isoformat() if when is not None else self.state["clock"], reason, **fields)
 
-    def reset(self, feed, reason):
+    def reset(self, feed, reason, *, preserve_historical_pending=False):
         self.execution.reset()
         self.sampled.reset()
         if self.coverage:
             self.coverage.record("reset")
         self.state["feed"] = feed
+        self.history_reference = None
         intrabar = self.state.get("intrabar")
         fields = {}
         if intrabar is not None:
@@ -214,7 +236,8 @@ class Observations:
             if disconnected:
                 intrabar["ready_after"] = None
             fields.update(risk_disconnected=disconnected, risk_terminal=not self.state["active"])
-        return paper.cancel_pending(self.state, reason) + [self.event("feed", reason, **fields)]
+        cancelled = [] if preserve_historical_pending else paper.cancel_pending(self.state, reason)
+        return cancelled + [self.event("feed", reason, **fields)]
 
     def finish(self, feed, reason):
         self.state.update(active=False, connected=False)
@@ -366,7 +389,7 @@ class Observations:
         return actions
 
     def history_deadline_events(self, now):
-        if self.history is None or not self.plan.get("diagnostics"):
+        if self.history is None or not (self.plan.get("diagnostics") or self.history_execution):
             return []
         due = candles.minute_of(now - self.history_window - dt.timedelta(microseconds=1)) - daily.MINUTE
         if (self.start <= due < self.cutoff and due + daily.MINUTE >= self.started_at
@@ -414,10 +437,13 @@ class Observations:
         return self.event("signal", reason + " Waiting for a subsequent fresh observation.", when=available_at, signal=evidence)
 
     def history_failure(self, now, reason):
+        clock_events = self.risk_clock(now) if self.history_execution else []
         if not self.state["active"] or now < self.checked_at or now >= self.cutoff:
-            return []
-        actions = self.history_deadline_events(now)
+            return clock_events
+        actions = clock_events + self.history_deadline_events(now)
         self.history.break_confirmation()
+        if self.history_execution:
+            actions.append(self.event("historical_snapshot_failed", "Historical read did not establish consistency.", when=now))
         if self.state["history"]["status"] != reason:
             self.state["history"]["status"] = reason
             actions.extend({**event, "at": now.isoformat()} for event in paper.cancel_pending(self.state, reason))
@@ -452,14 +478,17 @@ class Observations:
         if material:
             pending = self.state["pending"]
             if pending and any(row["minute"] in material for row in pending["signal"].get("strategy_candles", ())):
-                reason = "A material historical revision invalidated the pending strategy inputs."
+                reason = experiment.REVISION_CANCEL
                 actions.extend({**event, "at": now.isoformat()} for event in paper.cancel_pending(self.state, reason))
             filled = self.state["position"] or (self.state["trades"][-1] if self.state["trades"] else None)
-            if filled and not self.state["history"]["invalidated_fill"]:
+            if filled and (self.history_execution or not self.state["history"]["invalidated_fill"]):
                 signal = filled["signal"]
                 affected = [row["minute"] for row in signal.get("strategy_candles", ()) if row["minute"] in material]
                 if affected:
                     self.state["history"]["invalidated_fill"] = True
+                    if self.history_execution:
+                        revised = self.state["history"]["revised_inputs"]
+                        self.state["history"]["revised_inputs"] = sorted(set(revised) | set(affected))
                     actions.append(self.event(
                         "historical_fill_invalidated", "Historical inputs changed after the fill. The original fill is preserved.",
                         when=now, affected_candles=affected, original_entry=filled["entry"],
@@ -478,18 +507,26 @@ class Observations:
         return actions
 
     def history_response(self, batch, now):
+        clock_events = self.risk_clock(now, received=batch.requested_at) if self.history_execution else []
         if not self.state["active"] or now < self.checked_at or now >= self.cutoff:
-            return []
-        actions = self.history_deadline_events(now)
-        changes = self.history.ingest(batch, now, self.start, self.cutoff)
+            return clock_events
+        actions = clock_events + self.history_deadline_events(now)
+        response_id = self.history_response_id + 1 if self.history_execution else None
+        changes = self.history.ingest(batch, now, self.start, self.cutoff, response_id=response_id)
         if changes is None:
             return actions
+        if self.history_execution:
+            self.history_response_id = response_id
+            actions.append(self.event("historical_snapshot", "Validated post-close response delta.", when=now,
+                                      response_id=response_id, contract=self.plan["contract"],
+                                      **experiment.snapshot(batch, changes)))
         actions.extend(self.history_changes(changes, batch, now))
         status = self.state["history"]
         if status["invalidated_fill"]:
             message = "Historical fill inputs revised. New entries are blocked."
         elif status["candles"]:
-            message = "Stabilized traded candles available for shadow evaluation"
+            lane = "experimental signals" if self.history_execution else "shadow evaluation"
+            message = "Stabilized traded candles available for " + lane
         else:
             message = "Waiting for stabilized historical candles"
         if status["status"] != message:
@@ -499,12 +536,15 @@ class Observations:
         target = next_minute - daily.MINUTE
         deadline = next_minute + self.history_window
         if (status["invalidated_fill"] or not self.state["connected"] or not self.eligible_for_signal()
-                or next_minute < self.started_at or next_minute >= self.cutoff or now > deadline):
+                or next_minute < self.started_at or next_minute >= self.cutoff
+                or (now > deadline and not self.history_execution)):
             return actions
         bars = self.history.ending_at(target)
         if not bars:
             return actions
         outcome, evidence = candles.evaluate(self.plan, self.cutoff, bars)
+        if self.history_execution:
+            return actions + self.historical_signal(outcome, evidence, bars, next_minute, now, deadline)
         if outcome in ("unavailable", "warming") or not self.history.first_evaluation(target, bars):
             return actions
         if outcome == "no_signal":
@@ -519,6 +559,55 @@ class Observations:
         return actions + [self.arm_signal(evidence, next_minute, now, deadline,
                                           "Stabilized historical bar qualified for a shadow signal.", shadow=True)]
 
+    def historical_signal(self, outcome, evidence, bars, minute, available, deadline):
+        if outcome != "signal":
+            return []
+        decided = self.decision_clock() if self.decision_clock is not None else available
+        events = self.risk_clock(decided, received=available)
+        if not self.state["active"]:
+            return events
+        reference = self.history_reference
+        ready_after = self.state["intrabar"]["ready_after"]
+        rows = experiment.dependencies(self.history, bars)
+        if decided > deadline or not experiment.current_reference(reference, ready_after, decided, self.age, self.cutoff):
+            reason = ("Historical signal missed its original deadline." if decided > deadline else
+                      "Historical signal lacked a fresh trade from the current WebSocket connection.")
+            rejected = (minute, reason)
+            if self.history_rejection != rejected:
+                self.history_rejection = rejected
+                events.append(self.event("historical_signal_rejected", reason, when=decided,
+                                         candle=evidence["signal_candle"], deadline=deadline.isoformat()))
+            return events
+        if not self.history.first_evaluation(bars[-1][0], experiment.signal_version(rows)):
+            return events
+        self.state["history"]["signal_commit"] = None
+        evidence.update(candle_source=experiment.SOURCE, candle_available_at=experiment.signal_availability(rows),
+                        strategy_candles=rows, historical_response_at=available.isoformat(), reference=reference,
+                        entry_deadline=deadline.isoformat(), historical_response_id=self.history_response_id)
+        return events + [self.arm_signal(evidence, minute, decided, deadline, "Experimental historical signal qualified.",
+                                         clock_checked=True)]
+
+    def historical_entry_rejection(self, pending, sample, rejection, reason, *, when=None):
+        return self.event("historical_entry_rejected", reason, when=when, rejection=rejection,
+                          observation=sample, observation_id=sample["observation_id"], deadline=pending["deadline"],
+                          signal_response_id=pending["signal"]["historical_response_id"])
+
+    def historical_fill_timing(self, pending, sample):
+        evaluated = dt.datetime.fromisoformat(sample["evaluated_at"])
+        filled = self.decision_clock() if self.decision_clock is not None else evaluated
+        events = self.risk_clock(filled, received=evaluated)
+        if not self.state["active"]:
+            return events, None
+        deadline = dt.datetime.fromisoformat(pending["deadline"])
+        if (filled > deadline or self.risk_cutoff_seen is not None
+                or filled - dt.datetime.fromisoformat(sample["trade_at"]) > self.age):
+            reason = "Historical entry missed its deadline, cutoff or trade freshness gate."
+            events.append(self.historical_entry_rejection(pending, sample, "late_or_stale", reason, when=filled))
+            return events + paper.cancel_pending(self.state, reason), None
+        commit = self.state["history"]["signal_commit"]
+        return events, {"signal_commit_observed_at": commit["observed_at"], "fill_decided_at": filled.isoformat(),
+                        "signal_response_id": commit["response_id"], "observation_id": sample["observation_id"]}
+
     def fill(self, minute, tick, received, *, exit_fill=False, sample=None):
         state, plan = self.state, self.plan
         price = tick.price
@@ -530,7 +619,7 @@ class Observations:
                 if sample is None:
                     costs = daily.trade_costs(Decimal(entry["entry"]["observed_price"]), price, plan["settings"])
                     trade = {**entry, "exit": observation, **costs}
-                elif sample["normalized_price"] is None:
+                elif "intrabar_risk" in plan and sample["normalized_price"] is None:
                     return [self.event("risk_rejected", "The cutoff trade has no unambiguous grid price.",
                                        exit_reason="cutoff", rejection="off_grid", observation=sample)
                             ] + self.finish("Cutoff unresolved", "The cutoff trade has no unambiguous grid price.")
@@ -548,25 +637,39 @@ class Observations:
             events = [self.event("exit", "Modeled exit based on the timely observed cutoff trade.", trade=trade)]
             events.extend(paper.hit_limit(state, {"plan": plan}, trade["net_per_unit"], "realized"))
             return events + self.finish("Completed", "Configured cutoff finished the paper run.")
-        if self.history is not None:
+        if self.history is not None and not self.history_execution:
             return []
         pending = state["pending"]
         if pending is None or pending["minute"] != minute.isoformat() or received >= self.cutoff:
             return []
         decided = dt.datetime.fromisoformat(pending["signal"]["decided_at"])
+        deadline = dt.datetime.fromisoformat(pending["deadline"])
+        events, timing = [], {}
+        if self.history_execution:
+            commit = state["history"]["signal_commit"]
+            if (commit is None or commit["response_id"] != pending["signal"]["historical_response_id"]
+                    or not decided <= dt.datetime.fromisoformat(commit["observed_at"]) < tick.traded_at <= received
+                    or sample["generation"] != pending["signal"]["reference"]["generation"]):
+                return [self.historical_entry_rejection(pending, sample, "before_commit",
+                                                        "Trade did not follow the committed historical decision.")]
         if (received <= decided or tick.traded_at <= decided
-                or received > dt.datetime.fromisoformat(pending["deadline"])):
-            return []
+                or received > deadline):
+            return events
         if sample is not None:
             intrabar = state["intrabar"]
             if self.risk_cutoff_seen is not None or not risk.current_trade(sample, intrabar["ready_after"], self.age, self.cutoff):
-                return []
+                return events
         fee, slip = (Decimal(plan["settings"][k]) for k in ("round_trip_fee", "slippage_per_fill"))
-        blocked = paper.hit_limit(state, {"plan": plan}, -(fee + 2 * slip), "entry_costs")
+        entry_costs = -(fee + 2 * slip)
+        if self.history_execution and entry_costs <= -Decimal(plan["risk"]["loss_limit"]):
+            events, timing = self.historical_fill_timing(pending, sample)
+            if timing is None:
+                return events
+        blocked = paper.hit_limit(state, {"plan": plan}, entry_costs, "entry_costs")
         if blocked:
-            return blocked
+            return events + blocked
         levels = None
-        if sample is not None:
+        if sample is not None and "intrabar_risk" in plan:
             normalized = sample["normalized_price"]
             try:
                 if normalized is None:
@@ -574,24 +677,40 @@ class Observations:
                 levels = risk.position_levels(plan["intrabar_risk"], normalized,
                                               sample["evaluated_at"], sample["generation"])
             except daily.BacktestError as exc:
-                return paper.cancel_pending(state, str(exc))
+                return events + paper.cancel_pending(state, str(exc))
             price, observation = Decimal(normalized), sample
-        position = {"signal": pending["signal"], "entry": observation, "modeled_entry": str(daily.modeled_buy(price, slip))}
+        elif self.history_execution:
+            observation = sample
+        modeled = str(daily.modeled_buy(price, slip))
+        if self.history_execution:
+            events, timing = self.historical_fill_timing(pending, sample)
+            if timing is None:
+                return events
+            if levels is not None:
+                levels["activated_at"] = timing["fill_decided_at"]
+        position = {"signal": pending["signal"], "entry": observation, "modeled_entry": modeled}
         if levels is not None:
             position["intrabar"] = levels
+        if sample is not None:
             state["intrabar"]["status"] = "monitoring"
         state.update(position=position, pending=None)
-        return [self.event("entry", "Modeled buy from a subsequent fresh trade observation.", position=position)]
+        when = dt.datetime.fromisoformat(timing["fill_decided_at"]) if timing else None
+        return events + [self.event("entry", "Modeled buy from a subsequent fresh trade observation.", when=when,
+                                    position=position, **timing)]
 
     def risk_sample(self, tick, received):
         if "intrabar" not in self.state:
             return None
         evaluated = self.decision_clock() if self.decision_clock is not None else received
+        grid = (dict(normalized_price=risk.grid_price(tick.price, self.plan), basis=risk.VERSION)
+                if "intrabar_risk" in self.plan else dict(basis=experiment.RAW_BASIS))
+        if self.history_execution:
+            self.observation_id += 1
+            grid["observation_id"] = self.observation_id
         return {"trade_at": tick.traded_at.isoformat(), "observed_at": received.isoformat(),
                 "evaluated_at": evaluated.isoformat(), "clock_floor_at": max(self.risk_clock_high, received).isoformat(),
-                "observed_price": str(tick.price),
-                "normalized_price": risk.grid_price(tick.price, self.plan),
-                "security_id": tick.security_id, "segment": tick.segment, "basis": risk.VERSION,
+                "observed_price": str(tick.price), **grid,
+                "security_id": tick.security_id, "segment": tick.segment,
                 "generation": self.state["intrabar"]["generation"]}
 
     def consider_risk(self, sample):
@@ -599,8 +718,11 @@ class Observations:
                 or self.risk_cutoff_seen is not None):
             return []
         intrabar = self.state["intrabar"]
-        if sample["normalized_price"] is not None and risk.current_trade(sample, intrabar["ready_after"], self.age, self.cutoff):
+        if sample.get("normalized_price", sample["observed_price"]) is not None and risk.current_trade(
+                sample, intrabar["ready_after"], self.age, self.cutoff):
             intrabar["status"] = "monitoring"
+        if "intrabar_risk" not in self.plan:
+            return []
         reason = risk.exit_candidate(self.state["position"], sample, intrabar["ready_after"], self.age, self.cutoff)
         if reason is None:
             return []
@@ -653,7 +775,8 @@ class Observations:
         contiguous = previous is not None and minute - previous == daily.MINUTE and timely
         exit_continuous = contiguous and self.execution.continuous
         if previous != minute and not contiguous and previous is not None:
-            actions.extend(self.reset("Gap", "Missing minute or late boundary observation. Warm-up reset."))
+            actions.extend(self.reset("Gap", experiment.CONTINUITY_GAP,
+                                      preserve_historical_pending=self.history_execution))
         sample = self.risk_sample(tick, received)
         if sample is not None:
             clock_events = self.risk_clock(dt.datetime.fromisoformat(sample["evaluated_at"]), received=received)
@@ -665,6 +788,8 @@ class Observations:
             actions.extend(event for event in clock_events if event["kind"] != "risk_cutoff_observed")
             if not self.state["active"]:
                 return actions
+            if self.history_execution:
+                self.history_reference = sample
         if previous == minute:
             if self.history is None:
                 self.sampled.add(tick, received)
@@ -680,7 +805,7 @@ class Observations:
             self.state["feed"] = "Current observations" if contiguous else "Warming up"
             if not contiguous:
                 actions.append(self.event("warmup", "Trade continuity restarted. Waiting for a subsequent timely observation."))
-            return actions
+            return actions + (self.fill(minute, tick, received, sample=sample) if self.history_execution and timely else [])
         completed = self.sampled.opening(minute, tick, received, discard=not contiguous)
         if not contiguous:
             self.state["feed"] = "Warming up"
@@ -702,10 +827,13 @@ def append(db, key, plan_hash, state, events):
     db.execute("insert into research_live_paper_audit(run_id,seq,record,digest) values (?,?,?,?)",
                (key, seq + 1, record, daily.fingerprint(previous, record)))
     db.execute("update research_live_paper_runs set active=?,checkpoint=? where id=?", (int(state["active"]), daily.encode(state), key))
+    return seq + 1
 
 
 class Dashboard:
-    def __init__(self, store, feed=None, clock=None, *, auth=None, history_pacer=None):
+    def __init__(self, store, feed=None, clock=None, *, auth=None, history_pacer=None, experimental=False):
+        if experimental and not isinstance(getattr(store, "acceptance", None), AcceptanceDatabase):
+            raise IsolationError("Experimental execution requires an authorized acceptance store.")
         self.store = store
         self.auth = auth if auth is not None else dhan_auth.DhanAuth.from_env()
         self.feed = feed if feed is not None else wire.Feed()
@@ -713,6 +841,7 @@ class Dashboard:
         self.history_pacer = history_pacer if history_pacer is not None else dhan_chart.FetchPacer()
         self.transport_mode = "injected-test" if feed is not None else "provider"
         self.clock = clock if clock is not None else Clock()
+        self.experimental = experimental
         self.owner = uuid.uuid4().hex
         self.lock = threading.Lock()
         self.worker = None
@@ -736,8 +865,11 @@ class Dashboard:
                        [paper.decision("interrupted", checkpoint["clock"], reason)])
 
     def start(self, request):
+        if self.experimental and request.get("candle_source") == experiment.SOURCE:
+            with closing(self.store.db()):
+                pass
         now = self.clock.now()
-        contract, plan = settings(request, now)
+        contract, plan = settings(request, now, experimental=self.experimental)
         plan["transport_mode"] = self.transport_mode
         if not self.auth.configured:
             raise daily.BacktestError("Configure Dhan authentication on the backend.", 503)
@@ -746,7 +878,7 @@ class Dashboard:
         with self.lock:
             if self.worker is not None and self.worker.is_alive():
                 raise daily.BacktestError("Stop the current paper feed and wait for it to disconnect.", 409)
-            if "intrabar_risk" in plan:
+            if "intrabar_risk" in plan or plan.get("history_mode") == experiment.MODE:
                 now = self.clock.now()
                 if now.date().isoformat() != plan["session"] or now >= boundary(plan, plan["settings"]["cutoff"]):
                     raise daily.BacktestError("Contract verification completed after the paper start window.")
@@ -771,6 +903,7 @@ class Dashboard:
     def save(self, actions):
         if not actions:
             return
+        signal_record = None
         try:
             with closing(self.store.db()) as db, db:
                 db.execute("begin immediate")
@@ -785,7 +918,7 @@ class Dashboard:
                 if proposal is not None:
                     self.save_risk_exit(db, actions, proposal)
                 else:
-                    append(db, self.key, self.digest, self.engine.state, actions)
+                    signal_record = append(db, self.key, self.digest, self.engine.state, actions)
         except sqlite3.Error:
             # Discard speculative changes to signal, position or ledger if their journal did not commit.
             self.engine.state = json.loads(self.checkpoint)
@@ -796,6 +929,17 @@ class Dashboard:
             self.stopped.set()
             raise
         self.checkpoint = daily.encode(self.engine.state)
+        if self.engine.history_execution and signal_record is not None and any(event["kind"] == "signal" for event in actions):
+            observed = self.clock.now()
+            events = self.engine.risk_clock(observed)
+            if self.engine.state["active"]:
+                signal = self.engine.state["pending"]["signal"]
+                proof = {"response_id": signal["historical_response_id"], "signal_record": signal_record,
+                         "observed_at": observed.isoformat()}
+                self.engine.state["history"]["signal_commit"] = proof
+                events.append(self.engine.event("historical_signal_commit", "SQLite returned from the signal commit.",
+                                                when=observed, **proof))
+            self.save(events)
         if not self.engine.state["active"]:
             self.stopped.set()
 
@@ -968,19 +1112,36 @@ class Dashboard:
         session = dt.date.fromisoformat(engine.plan["session"])
         date_only = False
         fallback_after = 0.0
-        while not stopped.is_set() and self.clock.now() < engine.cutoff:
-            if self.clock.now() < engine.start:
+        def historical_clock():
+            with self.lock:
+                if self.engine is not engine or stopped.is_set():
+                    raise InterruptedError
+                now = self.clock.now()
+                self.save(engine.risk_clock(now))
+                if stopped.is_set() or engine.risk_cutoff_seen is not None:
+                    raise InterruptedError
+                return now
+
+        poll_clock = historical_clock if engine.history_execution else self.clock.now
+        while not stopped.is_set():
+            try:
+                now = poll_clock()
+            except (InterruptedError, sqlite3.Error):
+                return
+            if now >= engine.cutoff:
+                return
+            if (now if engine.history_execution else self.clock.now()) < engine.start:
                 stopped.wait(candles.HISTORY_POLL_SECONDS)
                 continue
             trace = {}
             terminal = False
             try:
                 batch = dhan_chart.read_intraday(
-                    contract, session, self.auth, self.history_pacer, trace=trace, clock=self.clock.now,
+                    contract, session, self.auth, self.history_pacer, trace=trace, clock=poll_clock,
                     date_only=date_only, allow_fallback=self.clock.monotonic() >= fallback_after, require_order=True,
                     stopped=stopped,
                 )
-            except InterruptedError:
+            except (InterruptedError, sqlite3.Error):
                 return
             except dhan_chart.ChartError as exc:
                 batch = None
@@ -1120,6 +1281,7 @@ class Dashboard:
             rows = db.execute("select id,plan,checkpoint from research_live_paper_runs order by id desc limit 100").fetchall()
             active = self.key if self.engine and self.engine.state["active"] else None
         return {"active": active, "mode": MODE, "dependency_available": self.feed.available(),
+                **({"experimental_historical_paper": True} if self.experimental else {}),
                 "provider": "Entitlement unverified until Dhan supplies current observations.",
                 "runs": [{"id": key, "contract": json.loads(p)["contract"], "session": json.loads(p)["session"],
                           "feed": json.loads(s)["feed"]} for key, p, s in rows]}
@@ -1168,8 +1330,12 @@ def _verify_audit(definition, digest, checkpoint, records):
         raise daily.BacktestError("The frozen live-paper plan or audit is unavailable.", 409)
     plan = json.loads(definition)
     execution = plan["settings"]
-    intrabar = risk.Audit(plan) if "intrabar_risk" in plan else None
-    price_key = "normalized_price" if intrabar is not None else "observed_price"
+    history_execution = "historical_paper_policy" in plan or plan.get("candle_source") == experiment.SOURCE
+    if history_execution:
+        intrabar = experiment.Audit(plan)
+    else:
+        intrabar = risk.Audit(plan) if "intrabar_risk" in plan else None
+    price_key = intrabar.price_key if intrabar is not None else "observed_price"
     for seq, (key, raw, stored) in enumerate(records, 1):
         if key != seq or daily.fingerprint(previous, raw) != stored:
             raise daily.BacktestError("The saved live-paper audit failed its hash check.", 409)
@@ -1178,11 +1344,17 @@ def _verify_audit(definition, digest, checkpoint, records):
         if intrabar is not None and intrabar.terminal_state is not None:
             intrabar.completion(snapshot)
             continue
+        if history_execution:
+            intrabar.begin_record(seq)
         for event in snapshot["events"]:
+            if not history_execution and event["kind"] in experiment.EVIDENCE_EVENTS:
+                raise daily.BacktestError("Experimental evidence requires its frozen historical paper policy.", 409)
             if intrabar is not None:
                 intrabar.event(event, position)
             if event["kind"] == "entry":
                 entry = event["position"]
+                if not history_execution and entry.get("signal", {}).get("candle_source") == experiment.SOURCE:
+                    raise daily.BacktestError("Experimental entries require their frozen historical paper policy.", 409)
                 modeled = daily.modeled_buy(Decimal(entry["entry"][price_key]), Decimal(execution["slippage_per_fill"]))
                 if position is not None or trades or str(modeled) != entry["modeled_entry"]:
                     raise daily.BacktestError("The saved modeled entry differs from its observed price and costs.", 409)

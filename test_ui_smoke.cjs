@@ -54,7 +54,8 @@ async function main() {
   await settle();
   const click = act => handlers.click({target:{closest:() => ({dataset:{act}})}});
   const fill = obj => Object.entries(obj).forEach(([k,v]) => find('#'+k).value=v);
-  if (process.argv.includes('--live-auth') || process.argv.includes('--live-risk')) {
+  const historicalTest=process.argv.includes('--live-historical-paper');
+  if (process.argv.includes('--live-auth') || process.argv.includes('--live-risk') || historicalTest) {
     const riskTest=process.argv.includes('--live-risk');
     await click('nav14');
     await Promise.all(requests);
@@ -67,6 +68,11 @@ async function main() {
       lpSlippage:'0.05',lpLimit:'20',lpAge:'90',lpObservation:'5'});
     assert.equal(find('#lpStopUnit').value,'off');
     assert.equal(find('#lpTargetUnit').value,'off');
+    if(historicalTest){
+      assert.match(find('#screen').innerHTML,/Experimental historical signals \+ WebSocket paper execution/);
+      fill({lpCandleSource:'dhan_historical_paper'});
+      find('#lpExperimentalConfirmed').checked=true;
+    }else assert.doesNotMatch(find('#screen').innerHTML,/dhan_historical_paper/);
     if(riskTest)fill({lpStopUnit:'points',lpStopValue:'0.15',lpTargetUnit:'percent',lpTargetValue:'15'});
     find('#lpConfirmed').checked=true;
     await click('liveStart');
@@ -74,6 +80,12 @@ async function main() {
     assert.equal(start.body.confirmed,true);
     assert.ok(!Object.hasOwn(start.body,'token')&&!Object.hasOwn(start.body,'client_id'));
     assert.match(find('#lpDetail').innerHTML,/PAPER ONLY \/ UNVALIDATED STRATEGY/);
+    if(historicalTest){
+      assert.equal(start.body.experimental_confirmed,true);
+      assert.equal(start.body.candle_source,'dhan_historical_paper');
+      assert.equal(start.body.transport,'websocket');
+      assert.match(find('#lpDetail').innerHTML,/Experimental historical entry deadline/);
+    }else assert.ok(!Object.hasOwn(start.body,'experimental_confirmed'));
     if(riskTest){
       assert.deepEqual(start.body.intrabar_risk,{
         stop_loss:{unit:'points',value:'0.15'},take_profit:{unit:'percent',value:'15'}
@@ -84,6 +96,23 @@ async function main() {
     }else assert.ok(!Object.hasOwn(start.body,'intrabar_risk'));
     await click('liveStop');
     assert.match(find('#message').textContent,/Paper feed stopped/);
+    if(historicalTest){
+      const box={};
+      const blank=()=>'';
+      const signal={candle_available_at:'09:03:02.100',decided_at:'09:03:02.300',
+        entry_deadline:'09:03:05.000',historical_response_id:4};
+      const run={id:1,events:[],plan:{history_mode:'experimental_paper',strategy:{},settings:{},risk:{},policy:{}},
+        state:{active:true,trades:[],pending:{signal,deadline:signal.entry_deadline},intrabar:{status:'waiting'},
+          history:{signal_commit:{response_id:4,observed_at:'09:03:02.500'}}}};
+      const renderer=vm.createContext({page:14,live:{current:run},document:{querySelector:()=>box},
+        esc:x=>String(x??''),dhanLabel:blank,card:x=>x,table:blank,btn:blank,
+        validationParams:blank,validationCosts:blank});
+      const labels=script.slice(script.indexOf('const liveRiskName='),script.indexOf('function syncLiveRisk(){'));
+      vm.runInContext(labels+script.slice(script.indexOf('function showLive(){'),script.indexOf('function haltLivePoll(){')),renderer);
+      vm.runInContext('showLive()',renderer);
+      assert.match(box.innerHTML,/Signal inputs available 09:03:02\.100 .* Decision 09:03:02\.300 .* Commit return 09:03:02\.500 .* Entry deadline 09:03:05\.000/);
+      return;
+    }
     if(riskTest){
       const box={};
       const run={id:1,events:[],plan:{intrabar_risk:{tick:{},...start.body.intrabar_risk},
